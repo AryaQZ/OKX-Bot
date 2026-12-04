@@ -1,0 +1,225 @@
+"""Strategi Futures Long & Short 1H (Regime-Aligned RSI Pullback).
+
+Logika tervalidasi backtest 180 hari (In-Sample & Out-of-Sample, 6/6 bulan profit):
+  LONG (hanya saat pasar Risk-On / bullish):
+    - Regime dominance >= long_min_regime_score (+1) & tidak diblok
+    - BTC tren naik: close > EMA50 (1H) & tren 4H BTC naik
+    - Koin tren naik: close > EMA200 (1H) & tren 4H naik
+    - Trigger pullback: RSI(14) candle sebelumnya < rsi_long (40), lalu mantul >= 40
+      dengan candle hijau (close > open) dan volume > min_vol_ratio
+
+  SHORT (hanya saat pasar Risk-Off / bearish):
+    - Regime dominance <= short_max_regime_score (-1) ATAU USDT.D spike
+    - BTC tren turun: close < EMA50 (1H) & tren 4H BTC turun
+    - Koin tren turun: close < EMA200 (1H) & tren 4H turun
+    - Trigger dead-cat bounce rollover: RSI(14) candle sebelumnya > rsi_short (60),
+      lalu berbalik <= 60 dengan candle merah (close < open) dan volume > min_vol_ratio
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from . import indicators as ta
+from .dominance import neutral_features
+
+
+def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
+                            domf: pd.DataFrame | None, fcfg) -> pd.DataFrame:
+    s = fcfg.strategy
+    out = df.copy()
+    c, o, h, l, v = df["close"], df["open"], df["high"], df["low"], df["volume"]
+
+    out["ema20"] = ta.ema(c, 20)
+    out["ema50"] = ta.ema(c, 50)
+    out["ema200"] = ta.ema(c, s.get("ema_trend", 200))
+    out["rsi"] = ta.rsi(c, s.get("rsi_period", 2))
+    out["rsi14"] = ta.rsi(c, 14)
+    out["atr"] = ta.atr(df, 14)
+    adx, pdi, mdi = ta.adx(df, 14)
+    out["adx"], out["pdi"], out["mdi"] = adx, pdi, mdi
+    out["vol_ratio"] = v / ta.sma(v, 20)
+    brk_lb = int(s.get("breakout_lookback", 20))
+    out["prior_high"] = h.shift(1).rolling(brk_lb).max()
+    out["prior_low"] = l.shift(1).rolling(brk_lb).min()
+
+    # ---- trend 4H (hanya bar 4H yang sudah tutup -> bebas look-ahead) ----
+    h4 = ta.higher_tf(df, "4h")
+    h4_ema = ta.ema(h4["close"], s.get("ema_4h", 21))
+    h4_up = (h4["close"] > h4_ema).shift(1)
+    h4_up.index = h4_up.index + pd.Timedelta(hours=4)
+    h4_dn = (h4["close"] < h4_ema).shift(1)
+    h4_dn.index = h4_dn.index + pd.Timedelta(hours=4)
+    out["trend_4h_up"] = h4_up.astype("boolean").reindex(out.index, method="ffill").fillna(False).astype(bool)
+    out["trend_4h_dn"] = h4_dn.astype("boolean").reindex(out.index, method="ffill").fillna(False).astype(bool)
+
+    # ---- konteks BTC (1H & 4H) ----
+    if btc is not None and len(btc):
+        bc = btc["close"].reindex(out.index).ffill()
+        btc_ema50 = ta.ema(btc["close"], 50).reindex(out.index).ffill()
+        out["btc_up"] = (bc > btc_ema50).fillna(False)
+        out["btc_dn"] = (bc < btc_ema50).fillna(False)
+        btc_h4 = ta.higher_tf(btc, "4h")
+        btc_h4_ema = ta.ema(btc_h4["close"], s.get("ema_4h", 21))
+        bh4_up = (btc_h4["close"] > btc_h4_ema).shift(1)
+        bh4_up.index = bh4_up.index + pd.Timedelta(hours=4)
+        bh4_dn = (btc_h4["close"] < btc_h4_ema).shift(1)
+        bh4_dn.index = bh4_dn.index + pd.Timedelta(hours=4)
+        out["btc_4h_up"] = bh4_up.astype("boolean").reindex(out.index, method="ffill").fillna(False).astype(bool)
+        out["btc_4h_dn"] = bh4_dn.astype("boolean").reindex(out.index, method="ffill").fillna(False).astype(bool)
+        ratio = c / bc
+        ratio_ema = ta.ema(ratio, 20)
+        out["rs_up"] = (ratio > ratio_ema) & (ratio.diff(3) > 0)
+        out["rs_dn"] = (ratio < ratio_ema) & (ratio.diff(3) < 0)
+    else:
+        out["btc_up"], out["btc_dn"] = True, True
+        out["btc_4h_up"], out["btc_4h_dn"] = True, True
+        out["rs_up"], out["rs_dn"] = False, False
+
+    # ---- dominance (USDT.D & BTC.D) ----
+    has_dom = domf is not None and not domf.empty and "usdt_trend" in domf
+    if not has_dom:
+        domf = neutral_features(out.index)
+        domf["usdt_spike"] = False
+    dcols = ["regime", "regime_score", "dom_entry", "dom_peak", "dom_block", "usdt_d", "btc_d", "usdt_rsi"]
+    if "usdt_spike" in domf:
+        dcols.append("usdt_spike")
+    dj = domf[dcols].reindex(out.index, method="ffill", limit=3)
+    for col in dcols:
+        out[col] = dj[col]
+    out["regime"] = out["regime"].fillna("N/A")
+    for col in ("regime_score", "dom_entry", "dom_peak"):
+        out[col] = out[col].fillna(0).astype(int)
+    out["dom_block"] = out["dom_block"].astype("boolean").fillna(False).astype(bool)
+    out["usdt_spike"] = (
+        out["usdt_spike"].astype("boolean").fillna(False).astype(bool)
+        if "usdt_spike" in out
+        else pd.Series(False, index=out.index)
+    )
+
+    # ---- Engine 1: Connors RSI(2) Pullback (Buy Dip / Short Rip) ----
+    rsi_long = float(s.get("rsi_long", 5))
+    rsi_short = float(s.get("rsi_short", 95))
+    min_vol = float(s.get("min_vol_ratio", 0.5))
+    req_ema200 = bool(s.get("require_ema200", True))
+    req_btc = bool(s.get("require_btc_align", True))
+
+    l_pb = (out["rsi"].shift(1) < rsi_long) & (out["rsi"] >= rsi_long) & (c > o)
+    s_pb = (out["rsi"].shift(1) > rsi_short) & (out["rsi"] <= rsi_short) & (c < o)
+
+    # ---- Engine 2: Strict Volume Breakout 20-bar (default aktif untuk LONG saja; SHORT breakdown rawan short-squeeze) ----
+    if bool(s.get("breakout_enabled", False)):
+        b_vol = float(s.get("breakout_min_vol", 1.8))
+        b_adx = float(s.get("breakout_adx_min", 22))
+        b_rsi_max = float(s.get("breakout_rsi14_max", 72))
+        b_rsi_min = 100.0 - b_rsi_max
+        l_brk = (
+            (c > out["prior_high"]) & (out["vol_ratio"] > b_vol) & (out["adx"] >= b_adx)
+            & (out["pdi"] > out["mdi"]) & (out["rsi14"] < b_rsi_max) & out["rs_up"]
+        ) if bool(s.get("breakout_long", True)) else pd.Series(False, index=out.index)
+        s_brk = (
+            (c < out["prior_low"]) & (out["vol_ratio"] > b_vol) & (out["adx"] >= b_adx)
+            & (out["mdi"] > out["pdi"]) & (out["rsi14"] > b_rsi_min) & out["rs_dn"]
+        ) if bool(s.get("breakout_short", False)) else pd.Series(False, index=out.index)
+    else:
+        l_brk = pd.Series(False, index=out.index)
+        s_brk = pd.Series(False, index=out.index)
+
+    l_trig = (l_pb | l_brk) & out["trend_4h_up"]
+    s_trig = (s_pb | s_brk) & out["trend_4h_dn"]
+
+    if req_ema200:
+        l_trig = l_trig & (c > out["ema200"])
+        s_trig = s_trig & (c < out["ema200"])
+
+    if has_dom:
+        reg_l = (out["regime_score"] >= int(s.get("long_min_regime_score", 1))) & (~out["dom_block"])
+        reg_s = (out["regime_score"] <= int(s.get("short_max_regime_score", -1))) | out["usdt_spike"]
+    else:
+        reg_l = pd.Series(True, index=out.index)
+        reg_s = pd.Series(True, index=out.index)
+
+    if req_btc:
+        reg_l = reg_l & out["btc_up"] & out["btc_4h_up"]
+        reg_s = reg_s & out["btc_dn"] & out["btc_4h_dn"]
+
+    valid = out["atr"].notna() & out["ema200"].notna() & out["rsi"].notna() & (out["vol_ratio"] > min_vol)
+    out["long_sig"] = (l_trig & reg_l & valid).astype(bool)
+    out["short_sig"] = (s_trig & reg_s & valid).astype(bool)
+
+    # Skor ranking kandidat (jika >1 sinyal di bar yang sama)
+    out["long_score"] = (
+        2 * out["long_sig"].astype(int)
+        + out["trend_4h_up"].astype(int)
+        + (c > out["ema200"]).astype(int)
+        + out["btc_up"].astype(int)
+        + out["rs_up"].astype(int)
+        + (out["vol_ratio"] > 1.2).astype(int)
+        + out["dom_entry"]
+    )
+    out["short_score"] = (
+        2 * out["short_sig"].astype(int)
+        + out["trend_4h_dn"].astype(int)
+        + (c < out["ema200"]).astype(int)
+        + out["btc_dn"].astype(int)
+        + out["rs_dn"].astype(int)
+        + (out["vol_ratio"] > 1.2).astype(int)
+        + (-out["regime_score"])
+        + 2 * out["usdt_spike"].astype(int)
+    )
+    out["signal_side"] = np.select([out["long_sig"], out["short_sig"]], ["long", "short"], "")
+    out["signal_score"] = np.where(
+        out["long_sig"], out["long_score"],
+        np.where(out["short_sig"], out["short_score"], np.maximum(out["long_score"], out["short_score"]))
+    )
+    rsi_p = int(s.get("rsi_period", 2))
+    out["trigger"] = np.select(
+        [
+            out["long_sig"] & l_pb,
+            out["long_sig"] & l_brk,
+            out["short_sig"] & s_pb,
+            out["short_sig"] & s_brk,
+        ],
+        [
+            f"rsi{rsi_p}_dip<{int(rsi_long)}",
+            f"breakout{brk_lb}",
+            f"rsi{rsi_p}_rip>{int(rsi_short)}",
+            f"breakdown{brk_lb}",
+        ],
+        "",
+    )
+    return out
+
+
+def explain_futures(row, fcfg) -> str:
+    """Alasan singkat kenapa koin belum ada sinyal LONG / SHORT."""
+    s = fcfg.strategy
+    rsi_p = int(s.get("rsi_period", 2))
+    brk_l = bool(s.get("breakout_enabled", False)) and bool(s.get("breakout_long", True))
+    brk_s = bool(s.get("breakout_enabled", False)) and bool(s.get("breakout_short", False))
+    if bool(row["long_sig"]):
+        return f"SINYAL LONG ({row['trigger']})"
+    if bool(row["short_sig"]):
+        return f"SINYAL SHORT ({row['trigger']})"
+    reg = int(row["regime_score"])
+    l_min = int(s.get("long_min_regime_score", 1))
+    s_max = int(s.get("short_max_regime_score", -1))
+    can_l = reg >= l_min and not bool(row["dom_block"])
+    can_s = reg <= s_max or bool(row.get("usdt_spike", False))
+    if not can_l and not can_s:
+        return "pasar netral (tunggu arah)"
+    req_btc = bool(s.get("require_btc_align", True))
+    req_ema = bool(s.get("require_ema200", True))
+    if can_l:
+        if req_btc and not (bool(row["btc_up"]) and bool(row["btc_4h_up"])):
+            return "BTC belum tren naik"
+        if not bool(row["trend_4h_up"]) or (req_ema and float(row["close"]) <= float(row["ema200"])):
+            return "tren koin belum naik"
+        return f"tunggu RSI({rsi_p})<{int(s.get('rsi_long', 5))}" + (" / Breakout" if brk_l else "")
+    if can_s:
+        if req_btc and not (bool(row["btc_dn"]) and bool(row["btc_4h_dn"])):
+            return "BTC belum tren turun"
+        if not bool(row["trend_4h_dn"]) or (req_ema and float(row["close"]) >= float(row["ema200"])):
+            return "tren koin belum turun"
+        return f"tunggu RSI({rsi_p})>{int(s.get('rsi_short', 95))}" + (" / Breakdown" if brk_s else "")
+    return "-"

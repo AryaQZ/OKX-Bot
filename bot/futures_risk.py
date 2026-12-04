@@ -1,0 +1,175 @@
+"""Manajemen posisi Futures (Isolated Margin Long & Short).
+Logika ini dipakai SAMA PERSIS oleh futures_backtest.py dan futures_live.py.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+
+
+@dataclass
+class FuturesPosition:
+    symbol: str
+    side: str                     # "long" atau "short"
+    entry_time: str
+    entry_price: float
+    contracts: float              # jumlah kontrak OKX tersisa
+    initial_contracts: float
+    ct_val: float                 # ukuran koin per 1 kontrak OKX (qty koin = contracts * ct_val)
+    leverage: float
+    margin: float                 # margin tersisa di posisi (USDT)
+    initial_margin: float         # margin awal saat buka posisi (USDT)
+    notional: float               # nilai notional awal (USDT)
+    stop: float
+    r: float                      # jarak SL awal per 1 koin (abs(entry - stop_awal))
+    tp1: float
+    tp2: float | None = None
+    tp1_done: bool = False
+    extreme_close: float = 0.0    # highest_close (long) atau lowest_close (short)
+    bars_held: int = 0
+    realized_pnl: float = 0.0     # PnL bersih yang sudah terealisasi (parsial + fee/funding)
+    fees_paid: float = 0.0
+    sl_algo_id: str = ""          # ID order OCO (SL + TP2) di server OKX
+    tp1_algo_id: str = ""         # ID order TP1 parsial (50%) di server OKX
+    entry_score: int = 0
+    regime: str = ""
+    trigger: str = ""
+    notes: list = field(default_factory=list)
+
+    @property
+    def qty(self) -> float:
+        """Jumlah unit koin base tersisa (= contracts * ct_val)."""
+        return self.contracts * self.ct_val
+
+    @property
+    def initial_qty(self) -> float:
+        return self.initial_contracts * self.ct_val
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d):
+        return cls(**d)
+
+
+def plan_futures_entry(side: str, price: float, atr: float, equity: float,
+                       free_cash: float, fcfg):
+    """Return dict sizing {notional, margin, stop, r, tp1, tp2} atau None jika tidak layak."""
+    rk = fcfg.risk
+    if atr is None or atr != atr or atr <= 0 or price <= 0:
+        return None
+    lev = float(rk.get("leverage", 2.0))
+    r = min(float(rk.stop_atr_mult) * atr, price * float(rk.max_stop_pct) / 100.0)
+    if r <= 0:
+        return None
+
+    if side == "long":
+        stop = price - r
+        tp1 = price + float(rk.tp1_r) * r
+        tp2 = price + float(rk.tp2_r) * r if rk.get("tp2_r") else None
+    else:
+        stop = price + r
+        tp1 = price - float(rk.tp1_r) * r
+        tp2 = price - float(rk.tp2_r) * r if rk.get("tp2_r") else None
+
+    risk_usdt = equity * float(rk.risk_per_trade_pct) / 100.0
+    notional_risk = risk_usdt / r * price
+    caps = [notional_risk, free_cash * 0.92 * lev]
+    max_m_pct = float(rk.get("max_margin_pct") or 0)
+    if max_m_pct > 0:
+        caps.append(equity * max_m_pct / 100.0 * lev)
+    max_m_usdt = float(rk.get("max_margin_usdt") or 0)
+    if max_m_usdt > 0:
+        caps.append(max_m_usdt * lev)
+
+    notional = min(caps)
+    margin = notional / lev
+    if margin < float(rk.get("min_margin_usdt", 5.0)):
+        return None
+    return {
+        "notional": notional,
+        "margin": margin,
+        "leverage": lev,
+        "stop": stop,
+        "r": r,
+        "tp1": tp1,
+        "tp2": tp2,
+    }
+
+
+def check_futures_intrabar(pos: FuturesPosition, high: float, low: float, fcfg):
+    """Cek SL / TP1 / TP2 terhadap range harga (konservatif: SL dicek paling dulu).
+    Return list aksi: ('close_all', price, reason) atau ('close_part', price, frac, 'tp1').
+    """
+    rk = fcfg.risk
+    if pos.side == "long":
+        if low <= pos.stop:
+            reason = "trail_stop" if pos.stop >= pos.entry_price else "stop_loss"
+            return [("close_all", pos.stop, reason)]
+        acts = []
+        if not pos.tp1_done and float(rk.tp1_fraction) > 0 and high >= pos.tp1:
+            acts.append(("close_part", pos.tp1, float(rk.tp1_fraction), "tp1"))
+        if pos.tp2 is not None and high >= pos.tp2:
+            acts.append(("close_all", pos.tp2, "tp2"))
+        return acts
+    else:
+        if high >= pos.stop:
+            reason = "trail_stop" if pos.stop <= pos.entry_price else "stop_loss"
+            return [("close_all", pos.stop, reason)]
+        acts = []
+        if not pos.tp1_done and float(rk.tp1_fraction) > 0 and low <= pos.tp1:
+            acts.append(("close_part", pos.tp1, float(rk.tp1_fraction), "tp1"))
+        if pos.tp2 is not None and low <= pos.tp2:
+            acts.append(("close_all", pos.tp2, "tp2"))
+        return acts
+
+
+def after_futures_tp1(pos: FuturesPosition, fcfg) -> None:
+    """Pindahkan SL ke breakeven + buffer fee/slippage setelah TP1 terisi."""
+    f = fcfg.fees
+    buf = 2.0 * (float(f.taker_pct) + float(f.slippage_pct)) / 100.0
+    pos.tp1_done = True
+    if pos.side == "long":
+        pos.stop = max(pos.stop, pos.entry_price * (1.0 + buf))
+    else:
+        pos.stop = min(pos.stop, pos.entry_price * (1.0 - buf))
+
+
+def on_futures_candle_close(pos: FuturesPosition, row, fcfg) -> tuple[str, str] | None:
+    """Update trailing stop & time stop setiap candle 1H tutup."""
+    rk = fcfg.risk
+    close, atr = float(row["close"]), float(row["atr"])
+    pos.bars_held += 1
+    trail_mult = float(rk.trail_atr_mult)
+
+    if pos.side == "long":
+        pos.extreme_close = max(pos.extreme_close or pos.entry_price, close)
+        if pos.tp1_done or pos.extreme_close >= pos.entry_price + pos.r:
+            pos.stop = max(pos.stop, pos.extreme_close - trail_mult * atr)
+        if pos.bars_held >= int(rk.max_hold_bars) and pos.extreme_close < pos.entry_price + 0.5 * pos.r:
+            return "close_all", "time_stop"
+    else:
+        pos.extreme_close = min(pos.extreme_close or pos.entry_price, close)
+        if pos.tp1_done or pos.extreme_close <= pos.entry_price - pos.r:
+            pos.stop = min(pos.stop, pos.extreme_close + trail_mult * atr)
+        if pos.bars_held >= int(rk.max_hold_bars) and pos.extreme_close > pos.entry_price - 0.5 * pos.r:
+            return "close_all", "time_stop"
+    return None
+
+
+def futures_unrealized_pnl(pos: FuturesPosition, price: float) -> float:
+    """Unrealized PnL (USDT) dari sisa kontrak di `price` (belum termasuk fee keluar)."""
+    if pos.side == "long":
+        return (price - pos.entry_price) * pos.qty
+    return (pos.entry_price - price) * pos.qty
+
+
+def futures_pnl_at(pos: FuturesPosition, price: float, fcfg) -> float:
+    """Estimasi total PnL bersih (USDT) jika seluruh sisa posisi ditutup di `price`."""
+    f = fcfg.fees
+    slip = float(f.slippage_pct) / 100.0
+    fee = float(f.taker_pct) / 100.0
+    fill = price * (1.0 - slip) if pos.side == "long" else price * (1.0 + slip)
+    gross = (fill - pos.entry_price) * pos.qty if pos.side == "long" else (pos.entry_price - fill) * pos.qty
+    exit_fee = pos.qty * fill * fee
+    return pos.realized_pnl + gross - exit_fee

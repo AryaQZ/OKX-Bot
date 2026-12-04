@@ -1,0 +1,282 @@
+"""OKX Spot Altcoin Momentum Bot - LIVE (uang asli)
+
+  python main.py scan                       # analisa sekali: rezim dominance + skor semua koin
+  python main.py backtest --days 180        # backtest (dengan & tanpa filter dominance)
+  python main.py run                        # bot 24/7: scan + order + monitor + dashboard
+  python main.py dashboard                  # dashboard saja (baca state, tanpa trading)
+  python main.py check [--roundtrip]        # cek kesiapan akun OKX (WAJIB sebelum run)
+  python main.py status                     # posisi terbuka & riwayat trade
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+
+import pandas as pd
+
+from bot.config import load_config, setup_logging
+
+pd.set_option("display.width", 200)
+pd.set_option("display.max_columns", 20)
+
+
+def cmd_scan(cfg, args):
+    from bot.dominance import DominanceFeed, dominance_features
+    from bot.exchange import MarketData
+    from bot.strategy import compute_signals
+
+    md = MarketData()
+    dom = DominanceFeed(cfg).history(400)
+    domf = dominance_features(dom, cfg)
+    d = domf.iloc[-1]
+    print(f"\nDOMINANCE @ {domf.index[-1]:%Y-%m-%d %H:%M} UTC")
+    print(f"  USDT.D {d.usdt_d:.3f}%  trend {d.usdt_trend:+d}  RSI {d.usdt_rsi:.0f}")
+    print(f"  BTC.D  {d.btc_d:.2f}%  trend {d.btc_trend:+d}")
+    print(f"  REGIME {d.regime}  | entry adj {d.dom_entry:+d} | peak adj {d.dom_peak:+d}"
+          f"{'  | ENTRY DIBLOK' if d.dom_block else ''}")
+    print("  last 12 jam regime:", " ".join(domf.regime.tail(12).str[:6]))
+
+    btc = md.ohlcv("BTC/USDT", "1h", cfg.candles)
+    syms = md.filter_symbols(args.symbols, cfg) if args.symbols else md.universe(cfg)
+    rows = {}
+    for s in syms:
+        try:
+            rows[s] = compute_signals(md.ohlcv(s, "1h", cfg.candles), btc, domf, cfg).iloc[-1]
+        except Exception as e:  # noqa: BLE001
+            print(f"  {s}: {e}")
+    t = pd.DataFrame(rows).T
+    cols = ["close", "entry_score", "buy", "trig_type", "rsi", "vol_ratio", "adx", "trend_4h",
+            "rs_up", "peak_score", "peak_flags"]
+    t = t[cols].sort_values("entry_score", ascending=False)
+    for c in ("rsi", "vol_ratio", "adx"):
+        t[c] = t[c].astype(float).round(1)
+    print(f"\nSKOR ENTRY (min {cfg.strategy.entry_score_min}) - candle tutup terakhir\n")
+    print(t.to_string())
+
+
+def cmd_backtest(cfg, args):
+    from bot.backtest import load_data, run_backtest, save_results
+    from bot.exchange import MarketData
+
+    syms = args.symbols
+    if not syms:
+        syms = MarketData().universe(cfg)
+        print(f"Universe saat ini ({len(syms)}): {', '.join(syms)}")
+        print("Catatan: memakai koin top-volume HARI INI -> ada survivorship bias.\n")
+    btc, data, dom = load_data(cfg, syms, args.days)
+    stats, tr, eq = run_backtest(cfg, btc, data, dom, use_dominance=True)
+    out = save_results(tr, eq, "_dom")
+    if not args.no_compare:
+        s2, tr2, eq2 = run_backtest(cfg, btc, data, dom, use_dominance=False)
+        save_results(tr2, eq2, "_nodom")
+        print("\n" + "=" * 64)
+        print(" PERBANDINGAN  dominance ON vs OFF")
+        print("=" * 64)
+        cmp = pd.DataFrame({"dominance_ON": stats, "dominance_OFF": s2})
+        print(cmp.to_string())
+    print(f"\nDetail trade & equity tersimpan di {out}")
+
+
+def cmd_run(cfg, args):
+    from bot.live import Bot
+    if cfg.mode == "live" and not args.yes:
+        ans = input("MODE LIVE = UANG ASLI. Ketik 'LIVE' untuk lanjut: ")
+        if ans.strip() != "LIVE":
+            sys.exit("Dibatalkan.")
+    bot = Bot(cfg)
+    if cfg.get("dashboard", {}).get("enabled", True):
+        from bot.dashboard import start_dashboard
+        try:
+            start_dashboard(cfg, background=True)
+        except OSError as e:
+            print(f"Dashboard gagal start (port dipakai?): {e}")
+    try:
+        bot.run()
+    except KeyboardInterrupt:
+        print("\nBot dihentikan. Posisi terbuka tetap tersimpan & akan dilanjutkan saat start lagi.")
+
+
+def cmd_check(cfg, args):
+    from bot.check import run_check
+    run_check(cfg, roundtrip=args.roundtrip)
+
+
+def cmd_dashboard(cfg, args):
+    from bot.dashboard import start_dashboard
+    start_dashboard(cfg, background=False)
+
+
+def cmd_status(cfg, args):
+    from bot.state import Store
+    st = Store(cfg.mode)
+    pos = st.positions()
+    print(f"\nMODE {cfg.mode.upper()} | posisi terbuka: {len(pos)}")
+    for p in pos.values():
+        print(f"  {p.symbol:<12} entry {p.entry_price:.6g} qty {p.qty:.6g} stop {p.stop:.6g} "
+              f"TP1 {'done' if p.tp1_done else '-'} bars {p.bars_held} {'TIGHT' if p.tight else ''}")
+    tr = st.trades(args.n)
+    if tr:
+        df = pd.DataFrame(tr)[["symbol", "entry_time", "exit_time", "pnl", "pnl_pct", "r_multiple",
+                               "reason", "regime"]]
+        print(f"\n{len(df)} trade terakhir | total PnL {df.pnl.sum():+.2f} | "
+              f"win rate {(df.pnl > 0).mean() * 100:.0f}%")
+        print(df.round(3).to_string(index=False))
+
+
+# =====================================================================
+#  Perintah FUTURES (OKX USDT Perpetual SWAP - terpisah dari Spot)
+# =====================================================================
+def cmd_futures_check(cfg, args):
+    from bot.futures_check import run_futures_check
+    run_futures_check(cfg, roundtrip=args.roundtrip)
+
+
+def cmd_futures_scan(cfg, args):
+    from bot.dominance import DominanceFeed, dominance_features
+    from bot.futures_exchange import FuturesMarketData
+    from bot.futures_strategy import compute_futures_signals, explain_futures
+
+    fcfg = cfg.futures
+    md = FuturesMarketData()
+    dom = DominanceFeed(cfg).history(400)
+    domf = dominance_features(dom, cfg)
+    d = domf.iloc[-1]
+    print(f"\nDOMINANCE @ {domf.index[-1]:%Y-%m-%d %H:%M} UTC")
+    print(f"  USDT.D {d.usdt_d:.3f}%  trend {d.usdt_trend:+d}  RSI {d.usdt_rsi:.0f}")
+    print(f"  BTC.D  {d.btc_d:.2f}%  trend {d.btc_trend:+d}")
+    sc = int(d.regime_score)
+    mode_hint = ("MODE LONG (Risk-On)" if sc >= int(fcfg.strategy.long_min_regime_score) and not bool(d.dom_block)
+                 else "MODE SHORT (Risk-Off)" if sc <= int(fcfg.strategy.short_max_regime_score) or bool(d.dom_block)
+                 else "NETRAL (tunggu arah)")
+    print(f"  REGIME {d.regime} ({sc:+d})  ->  {mode_hint}")
+
+    btc = md.ohlcv("BTC/USDT:USDT", "1h", max(300, cfg.candles))
+    syms = md.filter_symbols(args.symbols, cfg) if args.symbols else md.universe(cfg)
+    rows = {}
+    for s in syms:
+        try:
+            df = md.ohlcv(s, "1h", max(300, cfg.candles))
+            if len(df) < 210:
+                continue
+            r = compute_futures_signals(df, btc, domf, fcfg).iloc[-1]
+            rows[s] = {
+                "close": float(r["close"]),
+                "side": str(r["signal_side"]) or "-",
+                "score": int(r["signal_score"]),
+                "rsi": round(float(r["rsi"]), 1),
+                "vol": round(float(r["vol_ratio"]), 1),
+                "4h": "UP" if bool(r["trend_4h_up"]) else "DN",
+                "ema200": ">" if float(r["close"]) > float(r["ema200"]) else "<",
+                "status": explain_futures(r, fcfg),
+            }
+        except Exception as e:  # noqa: BLE001
+            print(f"  {s}: {e}")
+    t = pd.DataFrame(rows).T.sort_values(["side", "score"], ascending=[False, False])
+    print(f"\nFUTURES SCAN ({len(t)} SWAP aktif) — candle tutup terakhir\n")
+    print(t.to_string())
+
+
+def cmd_futures_backtest(cfg, args):
+    from bot.futures_backtest import load_futures_data, run_futures_backtest, save_futures_results
+    from bot.futures_exchange import FuturesMarketData
+
+    syms = args.symbols
+    if not syms:
+        syms = FuturesMarketData().universe(cfg)
+        print(f"Universe SWAP ({len(syms)}): {', '.join(s.split('/')[0] for s in syms)}")
+    btc, data, dom = load_futures_data(cfg, syms, args.days)
+    stats, tr, eq = run_futures_backtest(cfg, btc, data, dom, use_dominance=True)
+    out = save_futures_results(tr, eq, "_dom")
+    if not args.no_compare:
+        s2, tr2, eq2 = run_futures_backtest(cfg, btc, data, dom, use_dominance=False)
+        save_futures_results(tr2, eq2, "_nodom")
+        print("\n" + "=" * 68)
+        print(" PERBANDINGAN FUTURES  dominance ON vs OFF")
+        print("=" * 68)
+        cmp = pd.DataFrame({"dominance_ON": stats, "dominance_OFF": s2})
+        print(cmp.to_string())
+    print(f"\nDetail trade & equity Futures tersimpan di {out}")
+
+
+def cmd_futures_run(cfg, args):
+    from bot.futures_live import FuturesBot
+    if not args.yes:
+        ans = input(f"MODE FUTURES LIVE (ISOLATED {cfg.futures.risk.leverage}x) = UANG ASLI. "
+                    "Ketik 'FUTURES' untuk lanjut: ")
+        if ans.strip() != "FUTURES":
+            sys.exit("Dibatalkan.")
+    bot = FuturesBot(cfg)
+    if cfg.futures.get("dashboard", {}).get("enabled", True):
+        from bot.dashboard import start_dashboard
+        try:
+            start_dashboard(cfg, background=True, futures=True)
+        except OSError as e:
+            print(f"Dashboard Futures gagal start (port dipakai?): {e}")
+    try:
+        bot.run()
+    except KeyboardInterrupt:
+        print("\nBot Futures dihentikan. Posisi & server SL di OKX tetap aktif.")
+
+
+def cmd_futures_dashboard(cfg, args):
+    from bot.dashboard import start_dashboard
+    start_dashboard(cfg, background=False, futures=True)
+
+
+def cmd_futures_status(cfg, args):
+    from bot.futures_risk import FuturesPosition
+    from bot.state import Store
+    st = Store("futures", pos_cls=FuturesPosition)
+    pos = st.positions()
+    print(f"\nMODE FUTURES LIVE (ISOLATED {cfg.futures.risk.leverage}x) | posisi terbuka: {len(pos)}")
+    for p in pos.values():
+        print(f"  {p.side.upper():<5} {p.symbol:<16} entry {p.entry_price:.6g} margin {p.margin:.2f} "
+              f"stop {p.stop:.6g} SL_OKX={'Y' if p.sl_algo_id else 'N'} TP1={'done' if p.tp1_done else '-'}")
+    tr = st.trades(args.n)
+    if tr:
+        df = pd.DataFrame(tr)[["symbol", "side", "entry_time", "exit_time", "pnl", "pnl_pct",
+                               "r_multiple", "reason", "regime"]]
+        print(f"\n{len(df)} trade terakhir | total PnL {df.pnl.sum():+.2f} | "
+              f"win rate {(df.pnl > 0).mean() * 100:.0f}%")
+        print(df.round(3).to_string(index=False))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="OKX Spot & Futures Altcoin Momentum Bot")
+    ap.add_argument("--config", default=None)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("scan"); s.add_argument("--symbols", nargs="*")
+    b = sub.add_parser("backtest")
+    b.add_argument("--days", type=int, default=180)
+    b.add_argument("--symbols", nargs="*")
+    b.add_argument("--no-compare", action="store_true")
+    r = sub.add_parser("run"); r.add_argument("--yes", action="store_true")
+    st = sub.add_parser("status"); st.add_argument("-n", type=int, default=30)
+    sub.add_parser("dashboard")
+    ck = sub.add_parser("check"); ck.add_argument("--roundtrip", action="store_true")
+
+    # Subcommands Futures
+    fck = sub.add_parser("futures-check"); fck.add_argument("--roundtrip", action="store_true")
+    fs = sub.add_parser("futures-scan"); fs.add_argument("--symbols", nargs="*")
+    fb = sub.add_parser("futures-backtest")
+    fb.add_argument("--days", type=int, default=180)
+    fb.add_argument("--symbols", nargs="*")
+    fb.add_argument("--no-compare", action="store_true")
+    fr = sub.add_parser("futures-run"); fr.add_argument("--yes", action="store_true")
+    fst = sub.add_parser("futures-status"); fst.add_argument("-n", type=int, default=30)
+    sub.add_parser("futures-dashboard")
+    args = ap.parse_args()
+
+    cfg = load_config(args.config) if args.config else load_config()
+    setup_logging(args.cmd, pretty=args.cmd in ("run", "futures-run"))
+    {
+        "scan": cmd_scan, "backtest": cmd_backtest, "run": cmd_run,
+        "status": cmd_status, "dashboard": cmd_dashboard, "check": cmd_check,
+        "futures-check": cmd_futures_check, "futures-scan": cmd_futures_scan,
+        "futures-backtest": cmd_futures_backtest, "futures-run": cmd_futures_run,
+        "futures-status": cmd_futures_status, "futures-dashboard": cmd_futures_dashboard,
+    }[args.cmd](cfg, args)
+
+
+if __name__ == "__main__":
+    main()

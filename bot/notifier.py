@@ -1,0 +1,25 @@
+from __future__ import annotations
+
+import logging
+
+import requests
+
+from .config import env
+
+log = logging.getLogger(__name__)
+
+
+class Notifier:
+    def __init__(self, cfg):
+        self.token, self.chat = env("TELEGRAM_BOT_TOKEN"), env("TELEGRAM_CHAT_ID")
+        self.enabled = bool(cfg.telegram.enabled and self.token and self.chat)
+
+    def send(self, text: str) -> None:
+        log.info(text.replace("\n", " | "))
+        if not self.enabled:
+            return
+        try:
+            requests.post(f"https://api.telegram.org/bot{self.token}/sendMessage",
+                          json={"chat_id": self.chat, "text": text}, timeout=10)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Telegram gagal: %s", e)

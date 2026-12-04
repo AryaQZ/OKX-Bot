@@ -1,0 +1,236 @@
+# =====================================================================
+#  OKX Spot Altcoin Momentum Bot  -  konfigurasi utama
+# =====================================================================
+
+# Paket ini HANYA mode live = UANG ASLI di akun OKX Anda.
+# API key diisi di file .env (Read + Trade, TANPA Withdraw, wajib IP whitelist).
+mode: live
+
+quote: USDT
+timeframe: 1h
+
+# Koneksi OKX
+okx:
+  hostname: www.okx.com     # akun dari app.okx.com (US/AU) -> us.okx.com ; my.okx.com (EU) -> eea.okx.com
+  trade_quote_ccy: true     # kirim tradeQuoteCcy=USDT (wajib di sebagian wilayah, aman untuk lainnya)
+  proxy: "socks5h://127.0.0.1:40000"   # hanya trafik bot ke OKX lewat WARP proxy lokal; "" = koneksi langsung
+candles: 300                # jumlah candle 1H yang diambil per koin
+
+# ---------------------------------------------------------------------
+# Modal yang dikelola bot
+# ---------------------------------------------------------------------
+# Bot bekerja seperti sub-akun: modal bot = max_usdt + profit/loss trade bot sejak angka ini di-set.
+# USDT lain di akun OKX tidak akan dipakai. 0 = pakai seluruh saldo USDT bebas.
+# Mengubah angka ini = menghitung ulang modal bot dari angka baru.
+capital:
+  max_usdt: 0               # 0 = pakai seluruh saldo USDT bebas di Trading account (backtest fallback ke 250)
+
+# ---------------------------------------------------------------------
+# Universe altcoin
+# ---------------------------------------------------------------------
+# Saham tokenized (XNVDA, XQQQ, XMSTR, ...) & aset RWA/emas (PAXG, XAUT) SELALU diblokir
+# lewat instCategory OKX - di universe, scan, backtest, dan sebelum order dikirim.
+universe:
+  mode: auto               # auto = top volume OKX, manual = pakai daftar 'manual'
+  top_n: 30
+  min_quote_volume_24h: 3000000   # minimal volume 24 jam (USDT)
+  refresh_hours: 6
+  # Stablecoin dibuang otomatis: nama mengandung USD/EUR, ATAU harga menempel di ~1.00 (range 24j < 1.5%).
+  # Daftar ini untuk pengecualian tambahan (BTC, versi "wrapped"/staked dari BTC/ETH, stablecoin lain).
+  exclude: [BTC, WBTC, STETH, WETH, DAI, TUSD, FDUSD, USDE, USAT, FRAX, GHO, XAUT, PAXG]
+  manual: [ETH/USDT, SOL/USDT, BNB/USDT, XRP/USDT, DOGE/USDT, ADA/USDT, AVAX/USDT, LINK/USDT, SUI/USDT, NEAR/USDT]
+
+# ---------------------------------------------------------------------
+# Dominance (USDT.D & BTC.D) - filter keyakinan entry & exit
+# ---------------------------------------------------------------------
+dominance:
+  enabled: true
+  source: tradingview       # tradingview (CRYPTOCAP:USDT.D / BTC.D) | coingecko (fallback, snapshot)
+  ema_fast: 12
+  ema_slow: 48
+  slope_bars: 3
+  flat_threshold_pct: 0.15  # selisih EMA fast-slow (%) di bawah ini dianggap 'flat'
+  rsi_period: 14
+  usdt_rsi_high: 68         # USDT.D overbought -> biasanya dekat BOTTOM altcoin
+  usdt_rsi_low: 32          # USDT.D oversold   -> biasanya dekat PUNCAK altcoin
+  usdt_spike_pct: 0.6       # USDT.D naik >0.6% dalam 3 jam = risk-off mendadak
+  block_on_alt_bleed: true  # USDT.D naik & BTC.D naik -> tidak buka posisi baru
+
+# ---------------------------------------------------------------------
+# Strategi teknikal 1H
+# ---------------------------------------------------------------------
+strategy:
+  ema_fast: 9
+  ema_mid: 20
+  ema_slow: 50
+  ema_4h: 21
+  rsi_period: 14
+  # Hasil backtest 240 hari (lihat README): rsi50 trigger merugi -> dimatikan.
+  triggers: [macd, breakout]   # pilihan: macd, breakout, rsi50
+  require_trend: true       # wajib close>EMA50, EMA20>EMA50, tren 4H naik
+  trigger_min_vol: 1.2      # trigger wajib didukung volume > 1.2x rata-rata
+  min_regime_score: 1       # entry hanya saat USDT.D turun / BTC.D turun (filter paling berpengaruh)
+  require_btc_up: false
+  rsi_max_entry: 72         # di atas ini = sudah terlalu tinggi, jangan kejar
+  max_ext_atr: 2.2          # jarak close dari EMA20 maksimal (x ATR)
+  breakout_lookback: 20
+  vol_mult: 1.5             # volume > 1.5x rata-rata 20 bar
+  vol_mult_strong: 2.5
+  adx_min: 20
+  btc_crash_pct: -1.5       # BTC turun > 1.5% di 1 candle -> skip entry
+  entry_score_min: 7        # ambang skor entry (lihat strategy.py)
+  # deteksi puncak
+  rsi_peak: 75
+  peak_tighten_score: 2     # skor puncak >= ini -> trailing stop dirapatkan
+  peak_exit_score: 4        # skor puncak >= ini -> jual semua di close candle
+
+# ---------------------------------------------------------------------
+# Manajemen risiko
+# ---------------------------------------------------------------------
+risk:
+  # Contoh modal 250 USDT:
+  #   rugi maks per trade = 1% x 250 = 2.5 USDT
+  #   nilai per koin maks = 20% x 250 = 50 USDT  -> 4 posisi = maks 200 USDT terpakai, 50 USDT cadangan
+  #   batas rugi harian   = 4% x 250 = 10 USDT
+  risk_per_trade_pct: 1.0   # risiko per trade (% equity) jika kena stop loss
+  max_position_pct: 25      # nilai posisi maksimal per koin (% equity)
+  max_position_usdt: 70     # nilai posisi maksimal per trade (USDT) -> 4 posisi = maks 280 USDT terpakai
+  max_open_positions: 4     # maksimal 4 posisi terbuka bersamaan
+  min_order_usdt: 5         # di bawah ini tidak beli (minimum OKX untuk koin di universe ~1-3 USDT)
+  stop_atr_mult: 2.0        # SL awal = entry - 2x ATR
+  max_stop_pct: 8           # SL tidak lebih jauh dari 8%
+  tp1_r: 1.5                # take profit parsial di 1.5R
+  tp1_fraction: 0.5         # jual 50% di TP1, SL pindah ke breakeven
+  trail_atr_mult: 3.0       # trailing stop normal (highest close - 3 ATR)
+  trail_atr_mult_tight: 1.2 # trailing ketat saat sinyal puncak muncul
+  max_hold_bars: 72         # time stop: 72 jam tanpa progres >= 0.5R -> keluar
+  daily_loss_limit_pct: 4   # rugi harian > 4% -> stop entry baru hari itu
+  cooldown_bars: 6          # jeda sebelum entry ulang koin yang sama setelah exit
+
+# ---------------------------------------------------------------------
+# Eksekusi order BUY (SELL selalu market agar stop loss pasti tereksekusi)
+# ---------------------------------------------------------------------
+execution:
+  order_type: market        # market = langsung terisi | limit = pasang di bawah harga sinyal
+  limit_offset_pct: 0.15    # limit buy 0.15% di bawah harga close candle sinyal
+  limit_timeout_min: 20     # tidak terisi dalam 20 menit -> dibatalkan otomatis
+  # Catatan: limit lebih hemat fee (maker) tapi bisa ketinggalan breakout yang langsung terbang.
+  # Backtest dihitung dengan market order.
+
+fees:
+  taker_pct: 0.10           # market order
+  maker_pct: 0.08           # limit order yang terisi
+  slippage_pct: 0.05
+
+# ---------------------------------------------------------------------
+# Dashboard web (ikut menyala saat `python main.py run`)
+# ---------------------------------------------------------------------
+dashboard:
+  enabled: true
+  host: 127.0.0.1           # 127.0.0.1 = hanya PC ini. 0.0.0.0 = bisa dibuka dari HP di WiFi yang sama
+  port: 8787                # buka http://127.0.0.1:8787
+  password: ""              # WAJIB diisi jika host 0.0.0.0 (login: user bebas, password ini)
+
+loop:
+  monitor_seconds: 60       # cek SL/TP/trailing tiap 60 detik
+  candle_close_delay_s: 20  # tunggu 20 detik setelah candle tutup sebelum analisa
+  position_print_min: 15    # tabel posisi terbuka (harga live) di terminal tiap 15 menit; 0 = mati
+
+telegram:
+  enabled: false            # tidak dipakai. Opsional: aktif otomatis jika TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID diisi di .env
+
+# =====================================================================
+#  MODE FUTURES TERPISAH (OKX USDT Perpetual SWAP - Long & Short)
+#  Jalankan via `start_futures.bat` atau `python main.py futures-run`
+#  State DB terpisah (data/state_futures.db) & dashboard port 8788.
+# =====================================================================
+futures:
+  capital:
+    max_usdt: 0               # 0 = pakai seluruh saldo USDT bebas di Trading account (backtest default 325)
+  universe:
+    mode: manual              # manual = 30 koin Top OKX + filter OI 24j > -3% (56h: +32.2%, 42 tr, DD -12.0%; 189h: +115.8%)
+    top_n: 30
+    min_quote_volume_24h: 10000000
+    refresh_hours: 6
+    exclude: [BTC, WBTC, STETH, WETH, DAI, TUSD, FDUSD, USDE, USAT, FRAX, GHO, XAUT, PAXG]
+    manual:
+      - ETH/USDT:USDT
+      - SOL/USDT:USDT
+      - XRP/USDT:USDT
+      - DOGE/USDT:USDT
+      - SUI/USDT:USDT
+      - HYPE/USDT:USDT
+      - ZEC/USDT:USDT
+      - PEPE/USDT:USDT
+      - NEAR/USDT:USDT
+      - UNI/USDT:USDT
+      - FIL/USDT:USDT
+      - WLD/USDT:USDT
+      - OP/USDT:USDT
+      - BNB/USDT:USDT
+      - LINK/USDT:USDT
+      - BCH/USDT:USDT
+      - AAVE/USDT:USDT
+      - ADA/USDT:USDT
+      - ENA/USDT:USDT
+      - ARB/USDT:USDT
+      - LTC/USDT:USDT
+      - AVAX/USDT:USDT
+      - INJ/USDT:USDT
+      - TAO/USDT:USDT
+      - TRX/USDT:USDT
+      - DOT/USDT:USDT
+      - APT/USDT:USDT
+      - ATOM/USDT:USDT
+      - SEI/USDT:USDT
+      - TRUMP/USDT:USDT
+  # Strategi DUAL ENGINE ASIMETRIS:
+  #   LONG  (Risk-On) : Connors RSI(2)<5 mantul ATAU Volume Breakout 20-bar
+  #   SHORT (Risk-Off): Connors RSI(2)>95 berbalik saja (tanpa breakdown bawah agar anti short-squeeze)
+  # Backtest 180h (13 Blue-Chip, 2 pos, 3x): 124 trade (~21/bln), +74.1%, WR 64.5%, PF 1.73, DD -14.4%
+  strategy:
+    ema_trend: 200            # Long hanya di atas EMA200, Short hanya di bawah EMA200
+    ema_4h: 21                # tren 4H searah
+    rsi_period: 2             # Engine 1: Larry Connors RSI(2) tangkap pullback cepat 1-2 jam
+    rsi_long: 5               # LONG Engine 1: RSI(2) turun < 5 lalu mantul >= 5 (candle hijau)
+    rsi_short: 95             # SHORT Engine 1: RSI(2) naik > 95 lalu berbalik <= 95 (candle merah)
+    breakout_enabled: true    # Engine 2: Volume Breakout 20-bar
+    breakout_long: true       # aktif untuk LONG (+35.9 USDT, WR 57.5%)
+    breakout_short: false     # dimatikan untuk SHORT (breakdown bawah rawan short-squeeze & merugi)
+    breakout_lookback: 20
+    breakout_min_vol: 1.8     # volume wajib > 1.8x rata-rata 20 bar
+    breakout_adx_min: 22      # kekuatan tren ADX >= 22 searah DI
+    breakout_rsi14_max: 72    # hindari kejar LONG jika RSI(14) >= 72 (SHORT: <= 28)
+    long_min_regime_score: 1  # LONG hanya saat pasar Risk-On / bullish dominance
+    short_max_regime_score: -1 # SHORT hanya saat pasar Risk-Off / bearish dominance (atau USDT.D spike)
+    require_ema200: true
+    require_btc_align: true   # wajib searah tren BTC (1H EMA50 & 4H EMA21)
+    min_vol_ratio: 0.5
+    oi_filter_enabled: true   # filter data derivatif OKX gratis: hindari entry saat OI baru rontok/likuidasi
+    oi_min_change_24h_pct: -3.0  # blokir entry jika Open Interest USD turun > 3% dalam 24 jam terakhir
+  risk:
+    leverage: 3               # Isolated Margin 3x (likuidasi ~30-32%, jauh di luar SL maks 7%)
+    risk_per_trade_pct: 2.5   # risiko maks 2.5% equity per trade (~4.1 USDT @ 165 USDT) jika kena SL
+    max_margin_pct: 33        # margin maks per posisi (% equity)
+    max_margin_usdt: 55       # margin maks 55 USDT/trade (-> notional maks 165 USDT @ 3x; 2 posisi = maks 110 USDT margin)
+    min_margin_usdt: 5
+    max_open_positions: 2
+    stop_atr_mult: 2.5        # SL awal = 2.5x ATR (dipasang langsung di server OKX)
+    max_stop_pct: 7.0         # SL tidak lebih jauh dari 7%
+    tp1_r: 1.0                # TP1 di 1.0R -> tutup 50%, SL pindah breakeven di server OKX
+    tp1_fraction: 0.5
+    tp2_r: 2.5                # TP2 di 2.5R -> tutup semua sisa
+    trail_atr_mult: 2.5       # trailing stop 2.5 ATR setelah TP1 / +1R
+    max_hold_bars: 60         # time stop: 60 jam tanpa progres >= 0.5R -> tutup
+    daily_loss_limit_pct: 5.0
+    cooldown_bars: 6
+  fees:
+    taker_pct: 0.05           # OKX SWAP tier dasar: taker 0.05% (setengah dari spot!)
+    maker_pct: 0.02
+    slippage_pct: 0.05
+    funding_8h_pct: 0.01      # estimasi biaya funding per 8 jam untuk backtest
+  dashboard:
+    enabled: true
+    host: 127.0.0.1
+    port: 8788                # buka http://127.0.0.1:8788 (terpisah dari Spot 8787)
+    password: ""

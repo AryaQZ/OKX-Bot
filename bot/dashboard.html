@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Altcoin Bot Dashboard</title>
+<style>
+:root{
+  --bg:#0b0e13; --panel:#121720; --panel2:#171d28; --line:#232b38; --text:#e6e9ef; --muted:#8b95a7;
+  --green:#22c55e; --green-bg:rgba(34,197,94,.12); --red:#ef4444; --red-bg:rgba(239,68,68,.12);
+  --amber:#f59e0b; --amber-bg:rgba(245,158,11,.14); --blue:#60a5fa; --blue-bg:rgba(96,165,250,.13);
+  --chart:#60a5fa; --chart-fill:rgba(96,165,250,.12);
+}
+@media (prefers-color-scheme: light){
+  :root{ --bg:#f5f6f8; --panel:#ffffff; --panel2:#f8f9fb; --line:#e3e6eb; --text:#141821; --muted:#5f6b7d;
+    --green:#15803d; --green-bg:rgba(21,128,61,.10); --red:#c62828; --red-bg:rgba(198,40,40,.09);
+    --amber:#b45309; --amber-bg:rgba(180,83,9,.10); --blue:#2563eb; --blue-bg:rgba(37,99,235,.09);
+    --chart:#2563eb; --chart-fill:rgba(37,99,235,.08); }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.num{font-variant-numeric:tabular-nums}
+.wrap{max-width:1320px;margin:0 auto;padding:16px}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;margin-bottom:16px}
+h1{font-size:18px;margin:0;font-weight:650;letter-spacing:.2px}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;background:var(--panel2);border:1px solid var(--line)}
+.badge.live{background:var(--red-bg);color:var(--red);border-color:transparent}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.dot.on{background:var(--green);box-shadow:0 0 0 3px var(--green-bg)} .dot.off{background:var(--red);box-shadow:0 0 0 3px var(--red-bg)}
+.spacer{flex:1}
+.meta{color:var(--muted);font-size:12.5px}
+button{font:inherit;font-size:13px;cursor:pointer;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);padding:6px 12px}
+button:hover{border-color:var(--muted)}
+button.danger{color:var(--red);border-color:var(--red-bg);background:var(--red-bg)}
+button.warn{color:var(--amber);background:var(--amber-bg);border-color:transparent}
+button.small{padding:3px 9px;font-size:12px}
+.grid{display:grid;gap:12px}
+.kpis{grid-template-columns:repeat(auto-fit,minmax(170px,1fr));margin-bottom:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;min-width:0}
+.kpi .label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.5px}
+.kpi .value{font-size:22px;font-weight:650;margin-top:4px}
+.kpi .sub{color:var(--muted);font-size:12.5px;margin-top:2px}
+.pos{color:var(--green)} .neg{color:var(--red)}
+.two{grid-template-columns:minmax(0,2fr) minmax(0,1fr);margin-bottom:12px}
+@media (max-width:900px){.two{grid-template-columns:1fr}}
+h2{font-size:13px;margin:0 0 10px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px;font-weight:600;display:flex;align-items:center;gap:8px}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;color:var(--muted);font-weight:500;font-size:12px;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+tr:last-child td{border-bottom:none}
+td.r,th.r{text-align:right}
+.empty{color:var(--muted);padding:14px 4px;font-size:13px}
+.tag{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11.5px;font-weight:600;background:var(--panel2);border:1px solid var(--line);color:var(--muted)}
+.tag.g{background:var(--green-bg);color:var(--green);border-color:transparent}
+.tag.r{background:var(--red-bg);color:var(--red);border-color:transparent}
+.tag.a{background:var(--amber-bg);color:var(--amber);border-color:transparent}
+.regime{font-size:20px;font-weight:700;margin:2px 0 8px}
+.domrow{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)}
+.domrow:last-of-type{border-bottom:none}
+.strip{display:flex;gap:2px;margin-top:10px}
+.strip span{flex:1;height:18px;border-radius:3px}
+.alert{background:var(--red-bg);color:var(--red);border-radius:10px;padding:10px 14px;margin-bottom:12px;display:none}
+.alert.show{display:block}
+.alert.warnnet{background:var(--amber-bg);color:var(--amber)}
+.alert.old{background:var(--panel2);color:var(--muted);border:1px solid var(--line)}
+.pausebar{background:var(--amber-bg);color:var(--amber);border-radius:10px;padding:10px 14px;margin-bottom:12px;display:none;font-weight:600}
+.pausebar.show{display:block}
+svg{display:block;width:100%;height:220px}
+.bar{height:6px;background:var(--panel2);border-radius:4px;overflow:hidden;margin-top:8px}
+.bar>i{display:block;height:100%;background:var(--blue)}
+.tabs{display:flex;gap:6px}
+.tabs button.active{background:var(--blue-bg);color:var(--blue);border-color:transparent}
+/* kartu posisi */
+.pcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:12px}
+.pcard{background:var(--panel2);border:1px solid var(--line);border-left:4px solid var(--line);border-radius:10px;padding:12px 14px;min-width:0}
+.pcard.up{border-left-color:var(--green)} .pcard.down{border-left-color:var(--red)}
+.ptop{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ptop b{font-size:15px}
+.pbig{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:8px 0 2px}
+.pbig .usd{font-size:26px;font-weight:700;letter-spacing:-.3px}
+.pbig .pct{font-size:16px;font-weight:600}
+.pline{color:var(--muted);font-size:12.5px;margin-top:2px}
+.pline b{color:var(--text);font-weight:600}
+.track{position:relative;height:30px;margin:14px 6px 4px}
+.track .rail{position:absolute;left:0;right:0;top:13px;height:4px;border-radius:2px;background:var(--line)}
+.track .fill{position:absolute;top:13px;height:4px;border-radius:2px}
+.track .mk{position:absolute;top:6px;width:2px;height:18px;background:var(--muted);transform:translateX(-1px)}
+.track .mk.sl{background:var(--red)} .track .mk.tp{background:var(--green)}
+.track .now{position:absolute;top:8px;width:14px;height:14px;border-radius:50%;transform:translateX(-7px);border:2px solid var(--panel)}
+.track .lbl{position:absolute;top:-8px;font-size:10.5px;color:var(--muted);transform:translateX(-50%);white-space:nowrap}
+.pfoot{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted);flex-wrap:wrap}
+.pfoot .num b{font-weight:600}
+.ptotal{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;color:var(--muted);margin-bottom:10px}
+.ptotal b{font-size:15px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Altcoin Momentum Bot</h1>
+    <span id="mode" class="badge">-</span>
+    <span class="badge"><span id="alive" class="dot"></span><span id="aliveTxt">menghubungkan...</span></span>
+    <span class="meta" id="meta"></span>
+    <span class="spacer"></span>
+    <button id="scanBtn" title="Jalankan analisa penuh sekarang">Scan sekarang</button>
+    <button id="pauseBtn" class="warn">Pause entry</button>
+  </header>
+
+  <div class="alert" id="err"></div>
+  <div class="pausebar" id="pausebar">Entry baru DI-PAUSE. Posisi terbuka tetap dikelola (SL / TP / trailing).</div>
+
+  <div id="spotView">
+
+  <div class="grid kpis">
+    <div class="card kpi"><div class="label">Equity</div><div class="value num" id="k_eq">-</div><div class="sub num" id="k_eq_s"></div></div>
+    <div class="card kpi"><div class="label">PnL posisi terbuka</div><div class="value num" id="k_open">-</div><div class="sub num" id="k_open_s"></div></div>
+    <div class="card kpi"><div class="label">PnL realized hari ini</div><div class="value num" id="k_today">-</div><div class="sub num" id="k_today_s"></div></div>
+    <div class="card kpi"><div class="label">PnL realized total</div><div class="value num" id="k_real">-</div><div class="sub num" id="k_real_s"></div></div>
+    <div class="card kpi"><div class="label">Win rate</div><div class="value num" id="k_win">-</div><div class="sub num" id="k_win_s"></div></div>
+    <div class="card kpi"><div class="label">Cash</div><div class="value num" id="k_cash">-</div><div class="sub num" id="k_cash_s"></div></div>
+  </div>
+
+  <div class="card" id="stratCard" style="margin-bottom:12px;display:none">
+    <h2>Strategi &amp; Aturan Eksekusi <span class="spacer"></span><span class="tag" id="stratTag"></span></h2>
+    <div class="grid" id="stratBody" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;font-size:13px"></div>
+  </div>
+
+  <div class="grid two">
+    <div class="card">
+      <h2>Kurva equity <span class="spacer"></span><span class="meta" id="eqRange"></span></h2>
+      <div id="chart"></div>
+    </div>
+    <div class="card">
+      <h2>Dominance</h2>
+      <div class="regime" id="d_regime">-</div>
+      <div id="d_rows"></div>
+      <div class="meta" style="margin-top:10px">Regime 24 jam terakhir</div>
+      <div class="strip" id="d_strip"></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:12px">
+    <h2>Posisi terbuka <span class="tag" id="posCount">0</span></h2>
+    <div class="ptotal" id="posTotal"></div>
+    <div class="pcards" id="posTbl"></div>
+  </div>
+
+  <div class="card" style="margin-bottom:12px" id="pendCard">
+    <h2>Limit order pending <span class="tag" id="pendCount">0</span></h2>
+    <div class="tablewrap"><table id="pendTbl"></table></div>
+  </div>
+
+  <div class="card" style="margin-bottom:12px">
+    <h2>
+      <span class="tabs"><button class="small active" data-tab="trades">Riwayat trade</button><button class="small" data-tab="scan">Hasil scan terakhir</button></span>
+      <span class="spacer"></span><span class="meta" id="tabMeta"></span>
+    </h2>
+    <div class="tablewrap"><table id="tabTbl"></table></div>
+  </div>
+  </div><!-- /spotView -->
+
+  <div class="meta">Data diperbarui otomatis tiap 5 detik. Harga posisi dari ticker publik OKX. Mode LIVE: tombol Close / Scan / Pause mengirim perintah ke bot yang mengeksekusi order sungguhan.</div>
+</div>
+
+<script>
+const TOKEN = "__TOKEN__";
+let S = null, tab = "trades";
+const $ = id => document.getElementById(id);
+const fmt = (v, d=2) => v==null||isNaN(v) ? "-" : Number(v).toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d});
+const px = v => { if(v==null) return "-"; const a=Math.abs(v); const d = a>=1000?2: a>=1?4: a>=0.01?5:8; return fmt(v,d); };
+const sgn = (v, d=2, suf="") => v==null||isNaN(v) ? "-" : (v>0?"+":"") + fmt(v,d) + suf;
+const cls = v => v>0 ? "pos" : v<0 ? "neg" : "";
+const ago = ts => { if(!ts) return "-"; const s=Math.max(0,Date.now()/1000-ts); return s<90?Math.round(s)+" dtk lalu": s<5400?Math.round(s/60)+" mnt lalu": (s/3600).toFixed(1)+" jam lalu"; };
+const tloc = s => { if(!s) return "-"; const d=new Date(String(s).replace(" ","T")); return isNaN(d)? s : d.toLocaleString("id-ID",{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"}); };
+const esc = s => String(s??"").replace(/[&<>"]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const REG_COLOR = {ALTSEASON:"var(--green)",RISK_ON:"var(--green)",BTC_LED:"var(--blue)",ALT_ROTATE:"var(--blue)",
+  NEUTRAL:"var(--line)",BTC_DOMINANT:"var(--amber)",RISK_OFF:"var(--red)",ALT_BLEED:"var(--red)"};
+
+async function post(path, body){
+  const r = await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Bot-Token":TOKEN},body:JSON.stringify(body||{})});
+  if(!r.ok) alert("Gagal: "+r.status);
+  setTimeout(load, 800);
+}
+
+function kpis(){
+  const a = S.account, q = S.quote;
+  $("k_eq").textContent = fmt(a.equity) + " " + q;
+  $("k_eq_s").innerHTML = a.total_return_pct==null ? "" : `<span class="${cls(a.total_return_pct)}">${sgn(a.total_return_pct,2,"%")}</span> dari modal ${fmt(a.start)}`;
+  $("k_open").innerHTML = `<span class="${cls(a.open_pnl)}">${sgn(a.open_pnl)}</span>`;
+  const maxTrade = S.limits.max_position_usdt
+    ? (S.is_futures ? ` · maks ${fmt(S.limits.max_position_usdt,0)} ${q} margin/trade (${S.limits.leverage||2}x)`
+                    : ` · maks ${fmt(S.limits.max_position_usdt,0)} ${q}/trade`)
+    : "";
+  $("k_open_s").textContent = `${S.positions.length}/${S.limits.max_positions} posisi${maxTrade}`;
+  $("k_today").innerHTML = `<span class="${cls(a.today_pnl)}">${sgn(a.today_pnl)}</span>`;
+  const ds = S.limits.day_start_equity;
+  $("k_today_s").textContent = ds ? `batas rugi harian ${S.limits.daily_loss_limit_pct}% (${fmt(ds*S.limits.daily_loss_limit_pct/100)})` : "";
+  $("k_real").innerHTML = `<span class="${cls(a.realized_pnl)}">${sgn(a.realized_pnl)}</span>`;
+  $("k_real_s").textContent = `${a.trades} trade ditutup`;
+  $("k_win").textContent = a.trades ? fmt(a.win_rate,1)+"%" : "-";
+  $("k_win_s").textContent = a.profit_factor ? "profit factor " + fmt(a.profit_factor,2) : "";
+  $("k_cash").textContent = fmt(a.cash);
+  $("k_cash_s").textContent = a.reserved>0 ? `+ ${fmt(a.reserved)} terkunci di limit order` : q + " tersedia";
+}
+
+function header(){
+  const m = $("mode");
+  m.textContent = S.is_futures ? "FUTURES LIVE" : S.mode.toUpperCase();
+  m.className = "badge live";
+  document.title = S.is_futures ? "Altcoin Bot — FUTURES" : "Altcoin Bot Dashboard";
+  document.querySelector("h1").textContent = S.is_futures ? "Altcoin Futures Bot (Long & Short)" : "Altcoin Momentum Bot";
+  const b = S.bot;
+  $("alive").className = "dot " + (b.alive ? "on" : "off");
+  $("aliveTxt").textContent = b.alive ? "Bot berjalan" : "Bot TIDAK berjalan";
+  $("meta").textContent = `order: ${b.order_type||"market"} · analisa terakhir ${ago(b.last_analyze)} · cek posisi ${ago(b.last_monitor)} · ${(b.universe||[]).length} koin dipantau`;
+  const e = b.last_error, net = S.net || {};
+  const nowS = Date.now()/1000;
+  if(net.down_since){
+    $("err").className = "alert show warnnet";
+    $("err").textContent = `Koneksi ke OKX terputus sejak ${ago(net.down_since)} — bot terus mencoba otomatis. Posisi tersimpan aman; stop loss dicek lagi begitu tersambung. Angka di halaman ini memakai harga terakhir.`;
+  } else if(e && nowS - e.ts < 3600){
+    const pulih = b.last_monitor && b.last_monitor > e.ts + 5;
+    $("err").className = "alert show" + (pulih ? " old" : "");
+    $("err").textContent = pulih ? `Sempat error ${ago(e.ts)} (bot sudah berjalan normal lagi): ${e.msg}` : `Error ${ago(e.ts)}: ${e.msg}`;
+  } else $("err").className = "alert";
+  $("pausebar").className = "pausebar" + (S.paused ? " show" : "");
+  $("pauseBtn").textContent = S.paused ? "Lanjutkan entry" : "Pause entry";
+}
+
+function chart(pts, el, rangeEl, start){
+  pts = pts || [];
+  if(pts.length < 2){ el.innerHTML = '<div class="empty">Kurva equity muncul setelah bot berjalan beberapa menit (tercatat tiap 5 menit).</div>'; rangeEl.textContent=""; return; }
+  const W=800,H=220,P={l:56,r:10,t:10,b:22};
+  const xs=pts.map(p=>p[0]), ys=pts.map(p=>p[1]);
+  let y0=Math.min(...ys), y1=Math.max(...ys); if(y1-y0<1e-9){y0-=1;y1+=1} const pad=(y1-y0)*.08; y0-=pad; y1+=pad;
+  const X=t=>P.l+(t-xs[0])/(xs[xs.length-1]-xs[0])*(W-P.l-P.r), Y=v=>P.t+(1-(v-y0)/(y1-y0))*(H-P.t-P.b);
+  const line=pts.map((p,i)=>(i?"L":"M")+X(p[0]).toFixed(1)+","+Y(p[1]).toFixed(1)).join("");
+  const area=line+`L${X(xs[xs.length-1]).toFixed(1)},${H-P.b}L${P.l},${H-P.b}Z`;
+  let grid="";
+  for(let i=0;i<=3;i++){const v=y0+(y1-y0)*i/3, y=Y(v); grid+=`<line x1="${P.l}" x2="${W-P.r}" y1="${y}" y2="${y}" stroke="var(--line)"/><text x="${P.l-6}" y="${y+4}" text-anchor="end" font-size="11" fill="var(--muted)">${fmt(v,0)}</text>`;}
+  const base = start && start>y0 && start<y1 ? `<line x1="${P.l}" x2="${W-P.r}" y1="${Y(start)}" y2="${Y(start)}" stroke="var(--muted)" stroke-dasharray="4 4"/>` : "";
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${grid}${base}<path d="${area}" fill="var(--chart-fill)"/><path d="${line}" fill="none" stroke="var(--chart)" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>`;
+  const d=t=>new Date(t*1000).toLocaleString("id-ID",{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"});
+  rangeEl.textContent = d(xs[0]) + " → " + d(xs[xs.length-1]);
+}
+
+function stratInfo(){
+  const card = $("stratCard");
+  const st = S.strategy_info;
+  if(!st){ card.style.display="none"; return; }
+  card.style.display = "";
+  $("stratTag").textContent = `ISOLATED ${st.leverage}x · maks ${fmt(st.max_margin_usdt,0)} USDT margin/trade`;
+  const rp = st.rsi_period || 2;
+  const brkTxtL = (st.breakout_enabled && st.breakout_long) ? ` <b>ATAU Breakout ${st.breakout_lookback}j</b> (vol &gt; ${st.breakout_min_vol}x, ADX ≥ ${st.breakout_adx_min}, RS naik)` : "";
+  const brkTxtS = (st.breakout_enabled && st.breakout_short) ? ` <b>ATAU Breakdown ${st.breakout_lookback}j</b> (vol &gt; ${st.breakout_min_vol}x, ADX ≥ ${st.breakout_adx_min}, RS turun)` : "";
+  $("stratBody").innerHTML = `
+    <div style="background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px 12px">
+      <div class="meta" style="margin-bottom:4px">ENTRY — DUAL ENGINE: RSI(${rp}) + Breakout${st.breakout_lookback||20} (tiap 1H tutup)</div>
+      <div><span class="tag g">LONG</span> saat <b>Risk-On</b> (regime ≥ +${st.long_min_regime}): BTC &amp; koin tren 4H naik, harga &gt; EMA${st.ema_trend}, lalu <b>RSI(${rp}) &lt; ${st.rsi_long} mantul naik</b>${brkTxtL}.</div>
+      <div style="margin-top:6px"><span class="tag r">SHORT</span> saat <b>Risk-Off</b> (regime ≤ ${st.short_max_regime} / USDT.D spike): BTC &amp; koin tren 4H turun, harga &lt; EMA${st.ema_trend}, lalu <b>RSI(${rp}) &gt; ${st.rsi_short} berbalik turun</b>${brkTxtS}.</div>
+    </div>
+    <div style="background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px 12px">
+      <div class="meta" style="margin-bottom:4px">EXIT REAL-TIME DI SERVER OKX (0 dtk, tangkap wick)</div>
+      <div>• <b>OCO (SL ${st.stop_atr} ATR maks ${st.max_stop_pct}% + TP2 ${st.tp2_r||"-"}R):</b> terpasang <b>langsung di server OKX</b> — SL pakai mark price (anti wick palsu), TP2 pakai last price (tangkap wick profit).</div>
+      <div style="margin-top:4px">• <b>TP1 (${st.tp1_r}R, tutup ${st.tp1_pct}%):</b> juga terpasang <b>langsung di server OKX</b> (last price). Begitu terisi, bot otomatis geser SL OCO ke <b>breakeven</b>.</div>
+      <div style="margin-top:4px">• <b>Trailing (${st.trail_atr} ATR) &amp; Time Stop (${st.max_hold_bars}j):</b> geser garis trailing tiap 1H → order OCO di OKX otomatis ikut diperbarui · backup monitor tiap ${st.monitor_seconds} dtk.</div>
+    </div>
+    <div style="background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px 12px">
+      <div class="meta" style="margin-bottom:4px">UKURAN &amp; RISIKO</div>
+      <div>• Maks <b>${S.limits.max_positions} posisi</b> bersamaan · margin maks <b>${fmt(st.max_margin_usdt,0)} USDT/trade</b> (notional maks <b>${fmt(st.max_margin_usdt*st.leverage,0)} USDT</b> @ ${st.leverage}x).</div>
+      <div style="margin-top:4px">• Risiko rugi per trade dibatasi <b>${st.risk_pct}% equity</b> jika kena SL · batas rugi harian <b>${S.limits.daily_loss_limit_pct}%</b>.</div>
+    </div>`;
+}
+
+function dominance(){
+  const d = S.dominance;
+  if(!d){ $("d_regime").textContent="Belum ada data"; $("d_rows").innerHTML='<div class="empty">Muncul setelah analisa pertama.</div>'; $("d_strip").innerHTML=""; return; }
+  const arrow = t => t>0 ? '<span class="neg">▲ naik</span>' : t<0 ? '<span class="pos">▼ turun</span>' : '<span class="meta">■ flat</span>';
+  const futBlock = !S.is_futures && d.block;
+  $("d_regime").innerHTML = `<span style="color:${REG_COLOR[d.regime]||"var(--text)"}">${esc(d.regime)}</span> <span class="tag">${sgn(d.regime_score,0)}</span>` + (futBlock ? ' <span class="tag r">ENTRY DIBLOK</span>' : "");
+  const st = S.strategy_info || {};
+  const futDir = d.regime_score >= (st.long_min_regime??1) && !d.block
+    ? '<span class="tag g">MODE LONG (Risk-On)</span>'
+    : (d.regime_score <= (st.short_max_regime??-1) || d.block)
+      ? '<span class="tag r">MODE SHORT (Risk-Off)</span>'
+      : '<span class="tag a">NETRAL (tunggu arah)</span>';
+  const entryRow = S.is_futures
+    ? `<div class="domrow"><span>Arah Futures aktif</span><span>${futDir}</span></div>`
+    : `<div class="domrow"><span>Syarat entry (regime ≥ +1)</span><span>${d.regime_score>=1 && !d.block ? '<span class="tag g">TERPENUHI</span>' : '<span class="tag a">TIDAK</span>'}</span></div>`;
+  $("d_rows").innerHTML = `
+    <div class="domrow"><span>USDT.D</span><span class="num">${fmt(d.usdt_d,3)}% · ${arrow(d.usdt_trend)}</span></div>
+    <div class="domrow"><span>BTC.D</span><span class="num">${fmt(d.btc_d,2)}% · ${arrow(d.btc_trend)}</span></div>
+    <div class="domrow"><span>RSI USDT.D</span><span class="num">${fmt(d.usdt_rsi,0)}</span></div>
+    <div class="domrow"><span>Bonus entry / skor puncak</span><span class="num">${sgn(d.dom_entry,0)} / ${sgn(d.dom_peak,0)}</span></div>
+    ${entryRow}`;
+  $("d_strip").innerHTML = (d.history||[]).map(h=>`<span title="${esc(tloc(h[0]))}: ${esc(h[1])}" style="background:${REG_COLOR[h[1]]||"var(--line)"}"></span>`).join("");
+}
+
+
+/* Kartu posisi: PnL besar + bar harga (SL ← entry → sekarang → target). sgn: +1 long, -1 short */
+function pcard(o){
+  const g = o.sgn, R = Math.abs(o.entry - o.stop) || 1e-12;
+  const tgt = o.tp!=null ? o.tp : o.entry + g*2*R;                 // tanpa TP: skala sampai 2R
+  const far = g*(o.last - tgt) > 0 ? o.last : tgt;
+  const span = g*(far - o.stop) || 1e-12;
+  const X = v => Math.max(0, Math.min(100, g*(v - o.stop)/span*100));
+  const xe = X(o.entry), xn = X(o.last), up = o.pnl >= 0;
+  const fill = `left:${Math.min(xe,xn)}%;width:${Math.abs(xn-xe)}%;background:${up?"var(--green)":"var(--red)"}`;
+  const tpLbl = o.tp!=null ? (o.tpDone ? "TP1 ✓" : "TP1") : "2R";
+  return `<div class="pcard ${up?"up":"down"}">
+    <div class="ptop"><b>${o.name}</b>${o.sideTag||""}<span class="meta">${esc(o.trigger||"")} · ${o.bars} jam · masuk ${tloc(o.entry_time)}</span>
+      <span class="spacer"></span><button class="small danger" onclick="${o.close}">Close</button></div>
+    <div class="pbig"><span class="usd num ${cls(o.pnl)}">${sgn(o.pnl)} <span style="font-size:14px">USDT</span></span>
+      <span class="pct num ${cls(o.pct)}">${sgn(o.pct,2,"%")}${o.pctLbl?' <span class="meta">'+o.pctLbl+'</span>':""}</span>
+      <span class="tag ${o.r>0?"g":o.r<0?"r":""}">${sgn(o.r,2)}R</span>${o.extraTag||""}</div>
+    <div class="pline num">Entry <b>${px(o.entry)}</b> → sekarang <b>${px(o.last)}</b> <span class="${cls(g*(o.last-o.entry))}">(${sgn(g*(o.last/o.entry-1)*100,2,"%")})</span> · ${o.sizeTxt}</div>
+    <div class="track" title="posisi harga antara stop loss dan target">
+      <div class="rail"></div><div class="fill" style="${fill}"></div>
+      <div class="mk sl" style="left:0%"></div><span class="lbl" style="left:0%;transform:none">SL</span>
+      <div class="mk" style="left:${xe}%"></div><span class="lbl" style="left:${xe}%">entry</span>
+      <div class="mk tp" style="left:${X(tgt)}%"></div><span class="lbl" style="left:${X(tgt)}%">${tpLbl}</span>
+      <div class="now" style="left:${xn}%;background:${up?"var(--green)":"var(--red)"}" title="sekarang ${px(o.last)}"></div>
+    </div>
+    <div class="pfoot num">
+      <span>SL <b>${px(o.stop)}</b> (${sgn((o.stop/o.last-1)*100,1,"%")}) → <b class="${cls(o.pnl_sl)}">${sgn(o.pnl_sl)}</b> jika kena</span>
+      <span>${o.rightTxt}</span>
+    </div>${o.note?`<div class="pline" style="margin-top:6px">${o.note}</div>`:""}
+  </div>`;
+}
+function ptotal(P, el, key){
+  if(!P.length){ el.innerHTML=""; return; }
+  const t = P.reduce((a,p)=>a+p.pnl,0), sl = P.reduce((a,p)=>a+(p.pnl_sl||0),0);
+  el.innerHTML = `<span>Total PnL terbuka <b class="num ${cls(t)}">${sgn(t)} USDT</b></span><span>Jika semua kena SL <b class="num ${cls(sl)}">${sgn(sl)} USDT</b></span><span>${key}</span>`;
+}
+
+function positions(){
+  const P = S.positions; $("posCount").textContent = P.length;
+  ptotal(P, $("posTotal"), `${P.length}/${S.limits.max_positions} slot terpakai`);
+  if(!P.length){ $("posTbl").innerHTML = '<div class="empty">Tidak ada posisi terbuka. Bot menunggu sinyal di candle 1H berikutnya.</div>'; return; }
+  $("posTbl").innerHTML = P.map(p=>{
+    const isShort = p.side === "short";
+    const sgnDir = isShort ? -1 : 1;
+    const sideTag = p.side ? ` <span class="tag ${isShort?"r":"g"}">${p.side.toUpperCase()} ${p.leverage||""}x</span>` : "";
+    const slTag = (p.sl_on_exchange ? ' <span class="tag">OCO OKX ✓</span>' : "")
+      + (p.tp1_on_exchange ? ' <span class="tag">TP1 OKX ✓</span>' : "");
+    const sizeTxt = S.is_futures
+      ? `margin <b>${fmt(p.margin)}</b> · notional ${fmt(p.value)}`
+      : `nilai <b>${fmt(p.value)}</b> (modal ${fmt(p.cost)})`;
+    return pcard({name:esc(p.symbol.split("/")[0]), sgn:sgnDir, sideTag, entry:p.entry_price, last:p.last, stop:p.stop,
+      tp:p.tp1, tpDone:p.tp1_done, pnl:p.pnl, pct:p.pnl_pct, r:p.r_now, pnl_sl:p.pnl_sl, trigger:p.trigger, bars:p.bars,
+      entry_time:p.entry_time, close:`closePos('${esc(p.symbol)}')`, sizeTxt,
+      extraTag: slTag + (p.tight ? ' <span class="tag a">trailing rapat</span>' : p.tp1_done ? ' <span class="tag g">TP1 terisi · trailing</span>' : ""),
+      rightTxt: p.tp1_done ? `stop sudah breakeven · TP2 ${p.tp2?px(p.tp2):"trailing"}` : `TP1 <b>${px(p.tp1)}</b> (${sgn(sgnDir*(p.tp1/p.last-1)*100,1,"%")}) → <b class="pos">${sgn(p.pnl_tp1)}</b>`,
+    });
+  }).join("");
+}
+
+function pending(){
+  const P = S.pending; $("pendCount").textContent = P.length;
+  $("pendCard").style.display = (P.length || S.bot.order_type==="limit") ? "" : "none";
+  if(!P.length){ $("pendTbl").innerHTML = '<tr><td class="empty">Tidak ada limit order yang menunggu.</td></tr>'; return; }
+  $("pendTbl").innerHTML = `<tr><th>Koin</th><th class="r">Limit</th><th class="r">Harga</th><th class="r">Jarak</th><th class="r">Nilai</th><th>Umur</th><th></th></tr>` +
+    P.map(o=>`<tr><td><b>${esc(o.symbol)}</b></td><td class="r num">${px(o.limit)}</td><td class="r num">${px(o.last)}</td>
+      <td class="r num">${o.last? fmt((o.last/o.limit-1)*100,2)+"%":"-"}</td><td class="r num">${fmt(o.value)}</td>
+      <td style="min-width:140px">${fmt(o.age_min,0)} / ${o.timeout_min} mnt<div class="bar"><i style="width:${Math.min(100,o.age_min/o.timeout_min*100)}%"></i></div></td>
+      <td class="r"><button class="small" onclick="cancelOrd('${esc(o.symbol)}')">Batal</button></td></tr>`).join("");
+}
+
+function tabs(){
+  if(tab==="trades"){
+    const T = S.trades||[];
+    $("tabMeta").textContent = T.length ? `${T.length} trade terakhir` : "";
+    if(!T.length){ $("tabTbl").innerHTML='<tr><td class="empty">Belum ada trade yang ditutup.</td></tr>'; return; }
+    $("tabTbl").innerHTML = `<tr><th>Koin</th><th>Masuk</th><th>Keluar</th><th class="r">Entry</th><th class="r">Exit</th><th class="r">Modal</th><th class="r">PnL</th><th class="r">%</th><th class="r">R</th><th>Alasan</th><th>Regime</th></tr>` +
+      T.map(t=>`<tr><td><b>${esc(t.symbol)}</b>${t.side?` <span class="tag ${t.side==="short"?"r":"g"}">${t.side.toUpperCase()}</span>`:""}</td><td class="meta">${tloc(t.entry_time)}</td><td class="meta">${tloc(t.exit_time)}</td>
+        <td class="r num">${px(t.entry_price)}</td><td class="r num">${px(t.exit_price)}</td><td class="r num">${fmt(t.cost)}</td>
+        <td class="r num ${cls(t.pnl)}">${sgn(t.pnl)}</td><td class="r num ${cls(t.pnl_pct)}">${sgn(t.pnl_pct,2,"%")}</td>
+        <td class="r num ${cls(t.r_multiple)}">${sgn(t.r_multiple,2)}</td>
+        <td><span class="tag ${t.pnl>0?"g":"r"}">${esc(String(t.reason).split("(")[0])}</span></td><td class="meta">${esc(t.regime)}</td></tr>`).join("");
+  } else {
+    const sc = S.scan;
+    if(!sc){ $("tabTbl").innerHTML='<tr><td class="empty">Belum ada scan.</td></tr>'; $("tabMeta").textContent=""; return; }
+    $("tabMeta").textContent = `scan ${ago(sc.ts)} · ${sc.rows.length} koin`;
+    if(S.is_futures){
+      $("tabTbl").innerHTML = `<tr><th>Koin</th><th class="r">Harga</th><th class="r">Skor</th><th>Sinyal</th><th class="r">RSI 1H</th><th class="r">Volume</th><th>Tren 4H</th><th>Status</th></tr>` +
+        sc.rows.map(r=>`<tr><td><b>${esc(r.symbol)}</b></td><td class="r num">${px(r.close)}</td><td class="r num">${r.score}</td>
+          <td>${r.side==="short"?'<span class="tag r">SHORT</span>':r.side==="long"?'<span class="tag g">LONG</span>':'<span class="meta">-</span>'}</td>
+          <td class="r num">${fmt(r.rsi,1)}</td><td class="r num">${fmt(r.vol_ratio,1)}x</td>
+          <td>${r.trend_4h?'<span class="pos">naik</span>':'<span class="neg">turun</span>'}</td>
+          <td class="meta">${esc(r.trigger)}</td></tr>`).join("");
+    } else {
+      $("tabTbl").innerHTML = `<tr><th>Koin</th><th class="r">Harga</th><th class="r">Skor</th><th>Sinyal</th><th>Trigger / Status</th><th class="r">RSI</th><th class="r">Volume</th><th>Tren 4H</th><th class="r">Skor puncak</th><th>Tanda puncak</th></tr>` +
+        sc.rows.map(r=>`<tr><td><b>${esc(r.symbol)}</b></td><td class="r num">${px(r.close)}</td><td class="r num">${r.score}</td>
+          <td>${r.side==="short"?'<span class="tag r">SHORT</span>':r.side==="long"?'<span class="tag g">LONG</span>':r.buy?'<span class="tag g">BUY</span>':'<span class="meta">-</span>'}</td><td>${esc(r.trigger)||'<span class="meta">-</span>'}</td>
+          <td class="r num">${fmt(r.rsi,0)}</td><td class="r num">${fmt(r.vol_ratio,1)}x</td><td>${r.trend_4h?'<span class="pos">naik</span>':'<span class="meta">-</span>'}</td>
+          <td class="r num ${r.peak>=4?"neg":""}">${r.peak}</td><td class="meta">${esc(r.peak_flags)}</td></tr>`).join("");
+    }
+  }
+}
+
+function render(){
+  header();
+  kpis(); stratInfo(); chart(S.equity_curve, $("chart"), $("eqRange"), S.account.start); dominance(); positions(); pending(); tabs();
+}
+
+async function load(){
+  try{
+    const r = await fetch("/api/state",{cache:"no-store"});
+    S = await r.json(); render();
+  }catch(e){
+    $("alive").className="dot off"; $("aliveTxt").textContent="Dashboard tidak terhubung";
+  }
+}
+function closePos(s){ if(confirm(`Jual SEMUA ${s} di harga market sekarang?`)) post("/api/close",{symbol:s}); }
+function cancelOrd(s){ if(confirm(`Batalkan limit order ${s}?`)) post("/api/cancel",{symbol:s}); }
+$("pauseBtn").onclick = () => post("/api/pause",{paused:!S?.paused});
+$("scanBtn").onclick = () => { if(confirm("Jalankan analisa penuh sekarang? (bisa membuka posisi jika ada sinyal)")) post("/api/scan"); };
+document.querySelectorAll("[data-tab]").forEach(b=>b.onclick=()=>{ tab=b.dataset.tab; document.querySelectorAll("[data-tab]").forEach(x=>x.classList.toggle("active",x===b)); if(S) tabs(); });
+load(); setInterval(load, 5000);
+</script>
+</body>
+</html>
