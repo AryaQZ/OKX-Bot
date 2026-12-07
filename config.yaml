@@ -137,7 +137,8 @@ loop:
   position_print_min: 15    # tabel posisi terbuka (harga live) di terminal tiap 15 menit; 0 = mati
 
 telegram:
-  enabled: false            # tidak dipakai. Opsional: aktif otomatis jika TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID diisi di .env
+  enabled: false            # aktifkan true di VPS jika TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID diisi di .env
+  hourly_summary: true      # kirim ringkasan analisa & status posisi ke Telegram setiap 1 jam
 
 # =====================================================================
 #  MODE FUTURES TERPISAH (OKX USDT Perpetual SWAP - Long & Short)

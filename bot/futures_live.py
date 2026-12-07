@@ -436,6 +436,41 @@ class FuturesBot:
         eq = self.equity(cash=cash)
         console.footer(len(self.positions), int(fcfg.risk.max_open_positions), 0, eq, cash,
                        cfg.quote, time.time() - t0)
+        if self.notify.enabled and bool(cfg.telegram.get("hourly_summary", True)):
+            self._send_hourly_telegram(dom_snap, rows, eq, cash)
+
+    def _send_hourly_telegram(self, dom: dict | None, rows: dict, eq: float, cash: float):
+        """Kirim ringkasan analisa tiap 1 jam ke Telegram (waktu WIB / UTC+7)."""
+        wib = (self.last_bar_for_print + pd.Timedelta(hours=8)).strftime("%d %b %H:%M WIB")
+        lines = [f"⏱ FUTURES 1H | {wib}"]
+        if dom:
+            sc = dom["regime_score"]
+            mode = (
+                "LONG (Risk-On)" if sc >= int(self.fcfg.strategy.long_min_regime_score) and not dom["block"]
+                else "SHORT (Risk-Off)" if sc <= int(self.fcfg.strategy.short_max_regime_score) or dom["block"]
+                else "NETRAL (tunggu arah)"
+            )
+            lines.append(f"Pasar: {dom['regime']} ({sc:+d}) -> {mode}")
+            lines.append(f"USDT.D {dom['usdt_d']:.2f}% | BTC.D {dom['btc_d']:.2f}%")
+        lines.append(f"Akun: {eq:,.2f} USDT (cash {cash:,.2f}) | Posisi {len(self.positions)}/{self.fcfg.risk.max_open_positions}")
+        if self.positions:
+            lines.append("")
+            for sym, p in self.positions.items():
+                px = float(rows[sym]["close"]) if sym in rows else p.entry_price
+                pnl = futures_pnl_at(p, px, self.fcfg)
+                pct = pnl / p.initial_margin * 100.0 if p.initial_margin else 0.0
+                lines.append(
+                    f"• {p.side.upper()} {console.base(sym)} {console.px(p.entry_price)}->{console.px(px)} "
+                    f"| PnL {pnl:+.2f} ({pct:+.1f}%) | SL {console.px(p.stop)}"
+                )
+        elif rows:
+            cands = sorted(rows.items(), key=lambda x: (bool(x[1]["long_sig"]) or bool(x[1]["short_sig"]), int(x[1]["signal_score"])), reverse=True)[:3]
+            top_txt = ", ".join(f"{console.base(s)} (RSI {float(r['rsi']):.0f})" for s, r in cands)
+            st0 = explain_futures(cands[0][1], self.fcfg) if cands else ""
+            lines.append(f"Pantau: {top_txt}")
+            if st0:
+                lines.append(f"Status: {st0}")
+        self.notify.send("\n".join(lines))
 
     def _print_analysis(self, dom: dict | None, rows: dict):
         start = self.last_bar_for_print.to_pydatetime().astimezone()
