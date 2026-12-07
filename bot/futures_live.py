@@ -437,10 +437,10 @@ class FuturesBot:
         console.footer(len(self.positions), int(fcfg.risk.max_open_positions), 0, eq, cash,
                        cfg.quote, time.time() - t0)
         if self.notify.enabled and bool(cfg.telegram.get("hourly_summary", True)):
-            self._send_hourly_telegram(dom_snap, rows, eq, cash)
+            self._send_hourly_telegram(dom_snap, rows, eq, cash, btc)
 
-    def _send_hourly_telegram(self, dom: dict | None, rows: dict, eq: float, cash: float):
-        """Kirim ringkasan analisa tiap 1 jam ke Telegram (waktu WIB / UTC+7)."""
+    def _send_hourly_telegram(self, dom: dict | None, rows: dict, eq: float, cash: float, btc=None):
+        """Kirim laporan lengkap analisa tiap 1 jam ke Telegram (waktu WIB / UTC+7)."""
         wib = (self.last_bar_for_print + pd.Timedelta(hours=8)).strftime("%d %b %H:%M WIB")
         lines = [f"⏱ FUTURES 1H | {wib}"]
         if dom:
@@ -451,26 +451,67 @@ class FuturesBot:
                 else "NETRAL (tunggu arah)"
             )
             lines.append(f"Pasar: {dom['regime']} ({sc:+d}) -> {mode}")
-            lines.append(f"USDT.D {dom['usdt_d']:.2f}% | BTC.D {dom['btc_d']:.2f}%")
+            lines.append(f"USDT.D: {dom['usdt_d']:.2f}% | BTC.D: {dom['btc_d']:.2f}%")
+
+        # Info BTC 1H & 4H
+        if btc is not None and len(btc) and rows:
+            btc_px = float(btc["close"].iloc[-1])
+            sample = next(iter(rows.values()))
+            b1 = "NAIK" if bool(sample.get("btc_up", False)) else "TURUN"
+            b4 = "NAIK" if bool(sample.get("btc_4h_up", False)) else "TURUN"
+            lines.append(f"BTC: {btc_px:,.1f} | Tren 1H: {b1} · 4H: {b4}")
+
+        # Info Akun & Statistik
+        ts = self.store.trade_summary()
         lines.append(f"Akun: {eq:,.2f} USDT (cash {cash:,.2f}) | Posisi {len(self.positions)}/{self.fcfg.risk.max_open_positions}")
+        lines.append(
+            f"Stat: Hari ini {ts['today_pnl']:+.2f} | Total {ts['realized_pnl']:+.2f} USDT "
+            f"| WR {ts['win_rate']:.1f}% ({ts['trades']} tr)"
+        )
+
+        # Posisi terbuka
         if self.positions:
-            lines.append("")
+            lines.append("\n📌 POSISI TERBUKA:")
             for sym, p in self.positions.items():
                 px = float(rows[sym]["close"]) if sym in rows else p.entry_price
                 pnl = futures_pnl_at(p, px, self.fcfg)
                 pct = pnl / p.initial_margin * 100.0 if p.initial_margin else 0.0
+                tp1_tag = " TP1✓" if p.tp1_done else ""
                 lines.append(
-                    f"• {p.side.upper()} {console.base(sym)} {console.px(p.entry_price)}->{console.px(px)} "
-                    f"| PnL {pnl:+.2f} ({pct:+.1f}%) | SL {console.px(p.stop)}"
+                    f"• {p.side.upper()} {console.base(sym)} {console.px(p.entry_price)}→{console.px(px)} "
+                    f"| {pnl:+.2f} ({pct:+.1f}%) | SL {console.px(p.stop)}{tp1_tag}"
                 )
-        elif rows:
-            cands = sorted(rows.items(), key=lambda x: (bool(x[1]["long_sig"]) or bool(x[1]["short_sig"]), int(x[1]["signal_score"])), reverse=True)[:3]
-            top_txt = ", ".join(f"{console.base(s)} (RSI {float(r['rsi']):.0f})" for s, r in cands)
-            st0 = explain_futures(cands[0][1], self.fcfg) if cands else ""
-            lines.append(f"Pantau: {top_txt}")
-            if st0:
-                lines.append(f"Status: {st0}")
-        self.notify.send("\n".join(lines))
+
+        # Koin yang di-SKIP oleh filter OI jam ini
+        skips = getattr(self, "_last_oi_skips", [])
+        if skips:
+            lines.append("\n🛡 SKIP FILTER OI:")
+            for sym, side, oi_chg in skips:
+                lines.append(f"• {console.base(sym)} {side.upper()} dilewati (OI 24j {oi_chg:+.1f}%)")
+
+        # Daftar lengkap semua koin hasil scan
+        if rows:
+            ordered = sorted(
+                rows.items(),
+                key=lambda x: (bool(x[1]["long_sig"]) or bool(x[1]["short_sig"]), int(x[1]["signal_score"])),
+                reverse=True,
+            )
+            lines.append(f"\n📊 SCAN LENGKAP ({len(ordered)} KOIN):")
+            for sym, r in ordered:
+                if bool(r["long_sig"]):
+                    st = "SINYAL LONG"
+                elif bool(r["short_sig"]):
+                    st = "SINYAL SHORT"
+                else:
+                    st = explain_futures(r, self.fcfg)
+                lines.append(
+                    f"{console.base(sym):<6} {console.px(float(r['close']))} | R2:{float(r['rsi']):.0f} | V:{float(r['vol_ratio']):.1f}x | {st}"
+                )
+
+        msg = "\n".join(lines)
+        if len(msg) > 3950:
+            msg = msg[:3940] + "\n..."
+        self.notify.send(msg)
 
     def _print_analysis(self, dom: dict | None, rows: dict):
         start = self.last_bar_for_print.to_pydatetime().astimezone()
@@ -552,6 +593,7 @@ class FuturesBot:
                 cands.append((int(r["short_score"]), float(r["vol_ratio"]), "short", sym, r))
         cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
 
+        self._last_oi_skips = []
         for score, _, side, sym, row in cands:
             if len(self.positions) >= int(rk.max_open_positions):
                 break
@@ -559,6 +601,7 @@ class FuturesBot:
                 oi_min = float(self.fcfg.strategy.get("oi_min_change_24h_pct", -3.0))
                 oi_chg = self.md.oi_change_24h(sym)
                 if oi_chg is not None and oi_chg < oi_min:
+                    self._last_oi_skips.append((sym, side, oi_chg))
                     log.info("%s: sinyal %s diblokir filter OI (OI 24j %+.1f%% < %.1f%%)",
                              sym, side.upper(), oi_chg, oi_min)
                     console.event("SKIP", sym, f"{side.upper()} dilewati: OI 24j {oi_chg:+.1f}% (< {oi_min:.1f}%)")
