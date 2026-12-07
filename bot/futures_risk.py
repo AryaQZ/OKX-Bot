@@ -136,20 +136,26 @@ def after_futures_tp1(pos: FuturesPosition, fcfg) -> None:
 
 
 def on_futures_candle_close(pos: FuturesPosition, row, fcfg) -> tuple[str, str] | None:
-    """Update trailing stop & time stop setiap candle 1H tutup."""
+    """Update pelindung SL parsial, trailing stop & time stop setiap candle 1H tutup."""
     rk = fcfg.risk
     close, atr = float(row["close"]), float(row["atr"])
     pos.bars_held += 1
     trail_mult = float(rk.trail_atr_mult)
+    prot_at = float(rk.get("sl_protect_at_r") or 0.0)
+    prot_to = float(rk.get("sl_protect_to_r", -0.3))
 
     if pos.side == "long":
         pos.extreme_close = max(pos.extreme_close or pos.entry_price, close)
+        if not pos.tp1_done and prot_at > 0 and pos.r > 0 and close >= pos.entry_price + prot_at * pos.r:
+            pos.stop = max(pos.stop, pos.entry_price + prot_to * pos.r)
         if pos.tp1_done or pos.extreme_close >= pos.entry_price + pos.r:
             pos.stop = max(pos.stop, pos.extreme_close - trail_mult * atr)
         if pos.bars_held >= int(rk.max_hold_bars) and pos.extreme_close < pos.entry_price + 0.5 * pos.r:
             return "close_all", "time_stop"
     else:
         pos.extreme_close = min(pos.extreme_close or pos.entry_price, close)
+        if not pos.tp1_done and prot_at > 0 and pos.r > 0 and close <= pos.entry_price - prot_at * pos.r:
+            pos.stop = min(pos.stop, pos.entry_price - prot_to * pos.r)
         if pos.tp1_done or pos.extreme_close <= pos.entry_price - pos.r:
             pos.stop = min(pos.stop, pos.extreme_close + trail_mult * atr)
         if pos.bars_held >= int(rk.max_hold_bars) and pos.extreme_close > pos.entry_price - 0.5 * pos.r:

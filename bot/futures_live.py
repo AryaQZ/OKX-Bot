@@ -399,6 +399,8 @@ class FuturesBot:
             else:
                 if abs(p.stop - old_stop) / max(old_stop, 1e-12) > 1e-4:
                     self._move_sl_on_exchange(p, current_px=float(row["close"]))
+                    tag_sl = "trailing" if p.tp1_done else "pelindung SL -0.3R"
+                    console.event("SL", sym, f"SL OCO digeser {console.px(old_stop)} → {console.px(p.stop)} ({tag_sl})")
                 else:
                     self.store.save_position(p)
 

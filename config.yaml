@@ -217,6 +217,8 @@ futures:
     max_open_positions: 2
     stop_atr_mult: 2.5        # SL awal = 2.5x ATR (dipasang langsung di server OKX)
     max_stop_pct: 7.0         # SL tidak lebih jauh dari 7%
+    sl_protect_at_r: 0.6      # pelindung SL parsial: jika candle 1H tutup >= +0.6R (sebelum TP1),
+    sl_protect_to_r: -0.3     # geser SL OCO ke -0.3R (pangkas risiko SL 70% tanpa mudah ketendang BE)
     tp1_r: 1.0                # TP1 di 1.0R -> tutup 50%, SL pindah breakeven di server OKX
     tp1_fraction: 0.5
     tp2_r: 2.5                # TP2 di 2.5R -> tutup semua sisa
