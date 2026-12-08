@@ -122,7 +122,8 @@ Hasilnya:
   - `sl_protect_to_r: 0.15`: SL dinaikkan ke +0.15R begitu candle 1H tutup di +0.6R.
 - **Slot hari sepi** (`futures.drought`, kode di `bot/futures_drought.py`):
   - Kalau sampai 14:00 WIB belum ada posisi yang dibuka hari itu, bot boleh membuka 1 trade "hampir lolos" berukuran 0.5x.
-  - "Hampir lolos" artinya sinyal dari aturan yang sama dengan sebagian syarat dilonggarkan.
+  - "Hampir lolos" artinya sinyal dari aturan yang sama dengan satu syarat dilonggarkan: RSI(2) 15/85, regime dominance 0, atau tanpa EMA200.
+  - Syarat searah BTC 1H+4H **tidak pernah** dilonggarkan, karena trade melawan arah BTC rugi di riset.
   - Slot ini terpisah dari 2 slot normal, jadi maksimal ada 2 posisi normal ditambah 1 posisi hari sepi.
   - Di Telegram, trade ini diberi label `SLOT HARI SEPI`. Di riwayat trade, trigger-nya diawali `near:`.
   - **Mematikan:** set `futures.drought.enabled: false` lalu `sudo systemctl restart okx-futures`. Posisi hari sepi yang masih terbuka tetap dikelola sampai selesai.
@@ -130,12 +131,12 @@ Hasilnya:
 
   | Data uji Agustus–Desember | Sebelum | E2 + slot hari sepi |
   |---|---|---|
-  | Hari yang ada trade | 72% | 97.5% |
-  | Winrate | 54% | 58% |
-  | PnL | +56 USDT | +63 USDT |
-  | PF | 1.24 | 1.22 |
+  | Hari yang ada trade | 72% | 89% |
+  | Winrate | 54% | 60% |
+  | PnL | +56 USDT | +80 USDT |
+  | PF | 1.24 | 1.29 |
 
-  Trade hari sepi sendiri hanya sedikit untung.
+  Di data pemilihan (Januari–Agustus), PnL naik dari +109 ke +178 USDT dan drawdown turun dari -31% ke -19%.
 
 Posisi tersimpan di `data/state_live.db`. Jika bot restart, posisi lama dilanjutkan, dan saldo dicocokkan dengan akun OKX. Jika koin sudah Anda jual manual di OKX, posisi itu otomatis dihapus dari catatan bot.
 

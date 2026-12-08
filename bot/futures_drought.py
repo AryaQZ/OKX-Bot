@@ -3,16 +3,17 @@
 Jika sampai jam `cut_hour_wib` (default 14:00 WIB) belum ada posisi yang dibuka pada hari WIB itu,
 bot boleh membuka SATU trade "hampir lolos" berukuran `size_mult` (default 0.5x) di slot tersendiri
 (tidak memakai jatah max_open_positions). Sinyal "hampir lolos" = sinyal dari aturan strategi yang sama
-dengan beberapa syarat dilonggarkan, dicoba berurutan (tier pertama yang memberi sinyal dipakai):
-  1. RSI(2) 15/85            2. tanpa syarat BTC 1H+4H     3. regime dominance 0 boleh
-  4. tanpa syarat EMA200     5. RSI(2) 15/85 + tanpa BTC   6. (mulai `last_resort_hour_wib`, 20:00 WIB)
-                                                             RSI(2) 25/75 + tanpa BTC + regime 0
+dengan SATU syarat dilonggarkan, dicoba berurutan (tier pertama yang memberi sinyal dipakai):
+  1. RSI(2) 15/85            2. regime dominance 0 boleh     3. tanpa syarat EMA200
+Syarat searah BTC 1H+4H TIDAK PERNAH dilonggarkan: tier tanpa BTC (versi awal, mis. short ENA 08-12-2026
+saat BTC 4H naik) rugi di periode riset IS maupun OOS.
 Hanya untuk koin yang TIDAK punya sinyal normal di candle itu, tidak sedang ada posisi / cooldown.
 Exit, SL/TP, cooldown dan batas rugi harian sama dengan trade normal.
 
 Matikan kapan saja:  config.yaml -> futures.drought.enabled: false
-Riset (IS 2026-01..08 / OOS 2026-08..12, dengan exit E2): hari ada trade 72% -> 97%, WR 54% -> 58%,
-PnL OOS +56 -> +62 USDT. Trade "hampir lolos" sendiri hanya sedikit untung (OOS WR 56%, +9.8 USDT).
+Riset (IS 2026-01..08 / OOS 2026-08..12, dengan exit E2): hari ada trade 72% -> ~89%, WR 54% -> 60%,
+PnL OOS +56 -> +80 USDT, PF 1.24 -> 1.29 (IS: +109 -> +178, PF 1.25 -> 1.36, DD -31% -> -19%).
+Stabil untuk cut 13-15 WIB.
 """
 from __future__ import annotations
 
@@ -25,12 +26,8 @@ WIB = pd.Timedelta(hours=7)
 # (dipakai mulai jam: "cut" atau "last"), override kunci futures.strategy
 TIERS = [
     ("cut", {"rsi_long": 15, "rsi_short": 85}),
-    ("cut", {"require_btc_align": False}),
     ("cut", {"long_min_regime_score": 0, "short_max_regime_score": 0}),
     ("cut", {"require_ema200": False}),
-    ("cut", {"rsi_long": 15, "rsi_short": 85, "require_btc_align": False}),
-    ("last", {"rsi_long": 25, "rsi_short": 75, "require_btc_align": False,
-              "long_min_regime_score": 0, "short_max_regime_score": 0}),
 ]
 NEAR = "near"   # penanda di FuturesPosition.notes
 

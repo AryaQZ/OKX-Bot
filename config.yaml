@@ -237,9 +237,9 @@ futures:
     daily_loss_limit_pct: 5.0
     cooldown_bars: 6
   drought:                    # SLOT "HARI SEPI" (lihat bot/futures_drought.py). Matikan: enabled: false
+                              # syarat searah BTC 1H+4H tetap wajib untuk trade hari sepi
     enabled: true
     cut_hour_wib: 14          # belum ada entry hari ini (WIB) s/d jam ini -> boleh 1 trade "hampir lolos"
-    last_resort_hour_wib: 20  # mulai jam ini tier paling longgar (RSI2 25/75, tanpa BTC, regime 0) ikut dicoba
     size_mult: 0.5            # ukuran 0.5x trade normal (margin min tetap min_margin_usdt)
     slots: 1                  # slot terpisah dari max_open_positions (maks 2 normal + 1 hari sepi)
   fees:
