@@ -23,6 +23,7 @@ from .futures_risk import (
     plan_futures_entry,
 )
 from .futures_strategy import compute_futures_signals
+from . import futures_drought as fd
 
 log = logging.getLogger(__name__)
 WARMUP = 210   # butuh minimal 200 bar untuk EMA200
@@ -55,6 +56,11 @@ def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbos
     fcfg = cfg.futures
     domf = dominance_features(dom, cfg) if (use_dominance and len(dom) > 60) else None
     sig = {s: compute_futures_signals(df, btc, domf, fcfg) for s, df in data.items()}
+    # Slot "hari sepi": sinyal hampir-lolos per tier (aturan sama, syarat dilonggarkan)
+    dc = fd.drought_cfg(fcfg)
+    nm_sig = ([{s: compute_futures_signals(df, btc, domf, fd.relaxed_fcfg(fcfg, ov)) for s, df in data.items()}
+               for _, ov in fd.TIERS] if dc else [])
+    last_entry_wib = None
     timeline = sorted(set().union(*[d.index[WARMUP:] for d in sig.values()]))
 
     f = fcfg.fees
@@ -96,6 +102,7 @@ def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbos
                 "bars": p.bars_held, "reason": reason, "regime": p.regime,
                 "entry_score": p.entry_score, "trigger": p.trigger,
                 "leverage": p.leverage, "fees": p.fees_paid,
+                "kind": fd.NEAR if fd.is_near(p) else "strict",
             })
             del positions[p.symbol]
             cooldown[p.symbol] = t + pd.Timedelta(hours=int(rk.cooldown_bars))
@@ -149,7 +156,10 @@ def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbos
             continue
 
         # ---- entry baru ----
-        if len(positions) >= int(rk.max_open_positions):
+        mp = int(rk.max_open_positions)
+        drought = fd.in_drought(t, last_entry_wib, dc)
+        n_near = sum(1 for p in positions.values() if fd.is_near(p))
+        if len(positions) - n_near >= mp and not (drought and n_near < dc["slots"]):
             continue
         cands = []
         for sym, d in sig.items():
@@ -157,16 +167,23 @@ def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbos
                 continue
             row = d.loc[t]
             if row["long_sig"]:
-                cands.append((int(row["long_score"]), float(row["vol_ratio"]), "long", sym, row))
+                cands.append((int(row["long_score"]), float(row["vol_ratio"]), "long", sym, row, False))
             elif row["short_sig"]:
-                cands.append((int(row["short_score"]), float(row["vol_ratio"]), "short", sym, row))
+                cands.append((int(row["short_score"]), float(row["vol_ratio"]), "short", sym, row, False))
+            elif drought:
+                nc = fd.near_candidate([ns[sym].loc[t] if t in ns[sym].index else None for ns in nm_sig], t, dc)
+                if nc:
+                    cands.append((nc[0], nc[1], nc[2], sym, nc[3], True))
         cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
 
-        for score, _, side, sym, row in cands:
-            if len(positions) >= int(rk.max_open_positions):
-                break
+        for score, _, side, sym, row, near in cands:
+            n_near = sum(1 for p in positions.values() if fd.is_near(p))
+            if (near and n_near >= dc["slots"]) or (not near and len(positions) - n_near >= mp):
+                continue
             entry = float(row["close"]) * (1.0 + slip if side == "long" else 1.0 - slip)
             plan = plan_futures_entry(side, entry, float(row["atr"]), equity, cash, entry_fcfg_for(row, fcfg))
+            if plan and near:
+                plan = fd.scale_plan(plan, dc, fcfg)
             if not plan:
                 continue
             entry_fee = plan["notional"] * fee
@@ -183,6 +200,10 @@ def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbos
                 realized_pnl=-entry_fee, fees_paid=entry_fee,
                 entry_score=score, regime=str(row["regime"]), trigger=str(row["trigger"]),
             )
+            if near:
+                positions[sym].notes = [fd.NEAR]
+                positions[sym].trigger = "near:" + str(row["trigger"])
+            last_entry_wib = str(fd.wib_date(t))
 
     for sym in list(positions):
         close_pos(positions[sym], last_close[sym], timeline[-1], "end_of_test", 1.0)

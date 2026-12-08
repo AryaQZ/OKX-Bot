@@ -227,14 +227,21 @@ futures:
     stop_atr_mult: 2.5        # SL awal = 2.5x ATR (dipasang langsung di server OKX)
     max_stop_pct: 7.0         # SL tidak lebih jauh dari 7%
     sl_protect_at_r: 0.6      # pelindung SL parsial: jika candle 1H tutup >= +0.6R (sebelum TP1),
-    sl_protect_to_r: -0.3     # geser SL OCO ke -0.3R (pangkas risiko SL 70% tanpa mudah ketendang BE)
-    tp1_r: 1.0                # TP1 di 1.0R -> tutup 50%, SL pindah breakeven di server OKX
-    tp1_fraction: 0.5
+    sl_protect_to_r: 0.15     # geser SL OCO ke +0.15R (posisi terkunci untung kecil). [E2] dulu -0.3
+    tp1_r: 1.0                # TP1 di 1.0R -> tutup 30%, SL pindah breakeven di server OKX
+    tp1_fraction: 0.3         # [E2] dulu 0.5. Riset OOS: WR 54% -> 60%, PnL sama. 0.25-0.40 sama bagusnya;
+                              # sl_protect_to_r jangan > 0.15 (0.20 menurunkan PnL OOS)
     tp2_r: 2.5                # TP2 di 2.5R -> tutup semua sisa
     trail_atr_mult: 2.5       # trailing stop 2.5 ATR setelah TP1 / +1R
     max_hold_bars: 60         # time stop: 60 jam tanpa progres >= 0.5R -> tutup
     daily_loss_limit_pct: 5.0
     cooldown_bars: 6
+  drought:                    # SLOT "HARI SEPI" (lihat bot/futures_drought.py). Matikan: enabled: false
+    enabled: true
+    cut_hour_wib: 14          # belum ada entry hari ini (WIB) s/d jam ini -> boleh 1 trade "hampir lolos"
+    last_resort_hour_wib: 20  # mulai jam ini tier paling longgar (RSI2 25/75, tanpa BTC, regime 0) ikut dicoba
+    size_mult: 0.5            # ukuran 0.5x trade normal (margin min tetap min_margin_usdt)
+    slots: 1                  # slot terpisah dari max_open_positions (maks 2 normal + 1 hari sepi)
   fees:
     taker_pct: 0.05           # OKX SWAP tier dasar: taker 0.05% (setengah dari spot!)
     maker_pct: 0.02

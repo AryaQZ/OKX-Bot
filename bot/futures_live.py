@@ -33,6 +33,7 @@ from .futures_risk import (
     plan_futures_entry,
 )
 from .futures_strategy import btc_wait_reason, compute_futures_signals, explain_futures
+from . import futures_drought as fd
 from .notifier import Notifier
 from .state import Store
 
@@ -75,6 +76,7 @@ class FuturesBot:
         self._sync_exchange({})
         self._verify_and_heal_algos(force=True)
         self._capital_init()
+        self._seed_last_entry_day()
         self.universe: list[str] = []
         self.universe_ts = 0.0
         self.last_bar: pd.Timestamp | None = None
@@ -577,8 +579,13 @@ class FuturesBot:
                                float(ep.get("leverage") or info.get("lev") or self.fcfg.risk.leverage),
                                float(info["r"]), 0.0, int(info.get("score", 0)), str(info.get("regime", "")),
                                str(info.get("trigger", "")), margin=float(ep.get("margin") or 0.0))
+        if info.get("near"):
+            p.notes = [fd.NEAR]
         self.positions[sym] = p
         self.store.save_position(p)
+        ts = pd.Timestamp(float(info.get("ts") or time.time()), unit="s", tz="UTC")
+        if str(fd.wib_date(ts.floor("1h") - pd.Timedelta(hours=1))) > str(self.store.get("last_entry_wib_date") or ""):
+            self.store.set("last_entry_wib_date", str(fd.wib_date(ts.floor("1h") - pd.Timedelta(hours=1))))
         log.error("%s: posisi %s ditemukan di OKX tanpa konfirmasi order -> DIADOPSI bot (%.6g kontrak @ %.6g)",
                   sym, p.side.upper(), p.contracts, avg)
         self._safe_ensure_bracket(p)
@@ -622,7 +629,7 @@ class FuturesBot:
             raise DataIncomplete(f"candle BTC SWAP {bar:%H:%M} UTC belum tersedia dari OKX")
 
         symbols = list(dict.fromkeys(list(self.positions) + self.universe))
-        rows, failed = {}, []
+        rows, failed, dfs = {}, [], {}
         for sym in symbols:
             try:
                 df = self.md.ohlcv(sym, cfg.timeframe, n_candles)
@@ -632,6 +639,7 @@ class FuturesBot:
                     failed.append(sym)
                     continue
                 rows[sym] = compute_futures_signals(df, btc, domf, fcfg).iloc[-1]
+                dfs[sym] = df
             except ccxt.NetworkError as e:
                 failed.append(sym)
                 log.info("%s: data SWAP gagal (koneksi): %s", sym, e)
@@ -655,6 +663,7 @@ class FuturesBot:
             log.info("DOMINANCE | USDT.D=%.3f (%+d) | BTC.D=%.2f (%+d) | regime=%s (%+d)",
                      d.usdt_d, d.usdt_trend, d.btc_d, d.btc_trend, d.regime, d.regime_score)
         self.store.set("dominance", dom_snap)
+        self._scan_ctx = {"btc": btc, "domf": domf, "dfs": dfs}   # untuk sinyal "hampir lolos" (slot hari sepi)
 
         # ---- update posisi terbuka (trailing & time stop + amend atomik server SL) ----
         # Hanya SEKALI per candle 1H: "scan sekarang" dari dashboard / restart bot di jam yang
@@ -671,7 +680,7 @@ class FuturesBot:
             else:
                 if abs(p.stop - old_stop) / max(old_stop, 1e-12) > 1e-4:
                     self._move_sl_on_exchange(p, current_px=float(row["close"]))
-                    tag_sl = "trailing" if p.tp1_done else "pelindung SL -0.3R"
+                    tag_sl = "trailing" if p.tp1_done else f"pelindung SL {float(fcfg.risk.get('sl_protect_to_r', -0.3)):+g}R"
                     console.event("SL", sym, f"SL OCO digeser {console.px(old_stop)} → {console.px(p.stop)} ({tag_sl})")
                 else:
                     self.store.save_position(p)
@@ -785,6 +794,15 @@ class FuturesBot:
         skip_note = getattr(self, "_entry_skip_note", "")
         if skip_note:
             lines.append(f"\n⏳ ENTRY DILEWATI: {skip_note}")
+
+        dc = fd.drought_cfg(self.fcfg)
+        if dc:
+            near_open = [console.base(s) for s, p in self.positions.items() if fd.is_near(p)]
+            if near_open:
+                lines.append(f"🌙 Slot hari sepi terpakai: {', '.join(near_open)} (ukuran {dc['mult']:g}x)")
+            elif fd.in_drought(self.last_bar_for_print, self.store.get("last_entry_wib_date"), dc):
+                lines.append(f"🌙 Slot hari sepi AKTIF: belum ada trade hari ini -> cari sinyal hampir-lolos "
+                             f"({dc['mult']:g}x)")
 
         # Koin yang di-SKIP oleh filter OI jam ini
         skips = getattr(self, "_last_oi_skips", [])
@@ -904,6 +922,11 @@ class FuturesBot:
 
         cooldown = self.store.get("cooldown", {})
         now = pd.Timestamp.now(tz="UTC")
+        # Slot "hari sepi": belum ada entry di hari WIB ini & sudah lewat jam cut -> 1 trade hampir-lolos 0.5x
+        dc = fd.drought_cfg(self.fcfg)
+        n_near_now = self._n_near_slots()
+        near_ok = (fd.in_drought(self.last_bar_for_print, self.store.get("last_entry_wib_date"), dc)
+                   and n_near_now < dc["slots"])
         cands = []
         for sym, r in rows.items():
             if sym in self.positions or sym.startswith("BTC/"):
@@ -913,10 +936,17 @@ class FuturesBot:
             if pd.Timestamp(cooldown.get(sym, "1970-01-01T00:00:00Z")) > now:
                 continue
             if bool(r["long_sig"]):
-                cands.append((int(r["long_score"]), float(r["vol_ratio"]), "long", sym, r))
+                cands.append((int(r["long_score"]), float(r["vol_ratio"]), "long", sym, r, False))
             elif bool(r["short_sig"]):
-                cands.append((int(r["short_score"]), float(r["vol_ratio"]), "short", sym, r))
+                cands.append((int(r["short_score"]), float(r["vol_ratio"]), "short", sym, r, False))
+            elif near_ok:
+                nc = self._near_candidate(sym, dc)
+                if nc:
+                    cands.append((nc[0], nc[1], nc[2], sym, nc[3], True))
         cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        if any(c[5] for c in cands):
+            log.info("Slot hari sepi aktif: belum ada entry hari ini (WIB) -> kandidat hampir-lolos: %s",
+                     ", ".join(f"{console.base(c[3])} {c[2].upper()}" for c in cands if c[5]))
 
         # Posisi yang sudah ada di OKX (manual / bot lain / sisa lama) -> simbol itu tidak disentuh.
         # Di net_mode, order baru di simbol yang sama akan mengurangi/membalik posisi tersebut.
@@ -927,13 +957,18 @@ class FuturesBot:
             self._entry_skip_note = "cek posisi OKX gagal (koneksi), entry ditunda"
             return
 
-        for score, _, side, sym, row in cands:
+        for score, _, side, sym, row, near in cands:
             if self._stop_reason:
                 break
-            # OPEN yang hasilnya belum diketahui (pending_opens) ikut dihitung agar tidak melebihi batas
-            n_pend = sum(1 for s in (self.store.get("pending_opens", {}) or {}) if s not in self.positions)
-            if len(self.positions) + n_pend >= int(rk.max_open_positions):
-                break
+            # OPEN yang hasilnya belum diketahui (pending_opens) ikut dihitung agar tidak melebihi batas.
+            # Slot normal (max_open_positions) & slot hari sepi dihitung terpisah.
+            pend = {s: v for s, v in (self.store.get("pending_opens", {}) or {}).items() if s not in self.positions}
+            n_near = self._n_near_slots()
+            n_strict = len(self.positions) + len(pend) - n_near
+            if near and n_near >= dc["slots"]:
+                continue
+            if not near and n_strict >= int(rk.max_open_positions):
+                continue
             if sym in live_any:
                 log.warning("%s: sinyal %s dilewati -> sudah ada posisi di OKX yang bukan milik bot",
                             sym, side.upper())
@@ -951,6 +986,8 @@ class FuturesBot:
             cash = self.cash()
             price = float(row["close"])
             plan = plan_futures_entry(side, price, float(row["atr"]), eq, cash, entry_fcfg_for(row, self.fcfg))
+            if plan and near:
+                plan = fd.scale_plan(plan, dc, self.fcfg)     # ukuran 0.5x
             if not plan:
                 log.info("%s: sinyal %s tapi margin tidak layak (cash=%.2f)", sym, side.upper(), cash)
                 continue
@@ -959,7 +996,8 @@ class FuturesBot:
             # _sync_exchange akan menemukan posisinya di OKX lalu mengadopsi + memasang OCO.
             pend = self.store.get("pending_opens", {}) or {}
             pend[sym] = {"side": side, "ts": time.time(), "r": plan["r"], "price": price, "score": score,
-                         "regime": str(row["regime"]), "trigger": str(row["trigger"]), "lev": plan["leverage"]}
+                         "regime": str(row["regime"]), "trigger": ("near:" if near else "") + str(row["trigger"]),
+                         "lev": plan["leverage"], "near": bool(near)}
             self.store.set("pending_opens", pend)
             try:
                 filled_ct, ct_val, avg, fee_cost, lev = self.broker.open_position(
@@ -986,8 +1024,11 @@ class FuturesBot:
 
             # SIMPAN POSISI DULU ke DB segera setelah fill (anti orphan jika algo order error!)
             p = self._new_position(sym, side, filled_ct, ct_val, avg, lev, plan["r"], fee_cost,
-                                   score, str(row["regime"]), str(row["trigger"]))
+                                   score, str(row["regime"]), ("near:" if near else "") + str(row["trigger"]))
+            if near:
+                p.notes = [fd.NEAR]
             self.positions[sym] = p
+            self._mark_entry_today()
             self.store.save_position(p)
             self._clear_pending(sym)
 
@@ -1004,10 +1045,54 @@ class FuturesBot:
                 f"TP2 {console.px(p.tp2)} {'[2-OCO OKX ✓]' if p.sl_algo_id else '[backup monitor]'}",
             )
             self.notify.send(
-                f"FUTURES {side.upper()} {sym} ({lev:.0f}x)\nharga {avg:.6g} | margin {p.margin:.2f} USDT\n"
+                f"FUTURES {side.upper()} {sym} ({lev:.0f}x)"
+                + (" [SLOT HARI SEPI, ukuran 0.5x]" if near else "")
+                + f"\nharga {avg:.6g} | margin {p.margin:.2f} USDT\n"
                 f"SL {p.stop:.6g} | TP1 {p.tp1:.6g} | TP2 {(p.tp2 or 0):.6g}"
                 + ("" if p.sl_algo_id else "\n⚠ OCO server GAGAL dipasang, backup monitor aktif")
             )
+
+    def _n_near_slots(self) -> int:
+        """Slot hari sepi yang terpakai: posisi bertanda near + OPEN near yang belum terkonfirmasi."""
+        pend = self.store.get("pending_opens", {}) or {}
+        return (sum(1 for p in self.positions.values() if fd.is_near(p))
+                + sum(1 for s, v in pend.items() if s not in self.positions and v.get("near")))
+
+    def _seed_last_entry_day(self) -> None:
+        """Pertama kali jalan / DB baru: isi last_entry_wib_date dari entry terakhir (posisi & riwayat trade),
+        agar slot hari sepi tidak aktif di hari yang sebenarnya sudah ada entry."""
+        if self.store.get("last_entry_wib_date"):
+            return
+        times = [p.entry_time for p in self.positions.values()]
+        try:
+            times += [t["entry_time"] for t in self.store.trades(limit=5)]
+        except Exception:  # noqa: BLE001
+            pass
+        ts = [pd.Timestamp(t) for t in times if t]
+        if ts:
+            last = max(x.tz_localize("UTC") if x.tzinfo is None else x for x in ts)
+            self.store.set("last_entry_wib_date", str(fd.wib_date(last.floor("1h") - pd.Timedelta(hours=1))))
+
+    def _mark_entry_today(self) -> None:
+        """Catat hari WIB (dari label candle, sama dengan backtest) saat ada entry apa pun."""
+        self.store.set("last_entry_wib_date", str(fd.wib_date(self.last_bar_for_print)))
+
+    def _near_candidate(self, sym: str, dc: dict):
+        """Sinyal hampir-lolos 1 koin (tier dihitung malas, berhenti di tier pertama yang memberi sinyal)."""
+        ctx = getattr(self, "_scan_ctx", None) or {}
+        df = (ctx.get("dfs") or {}).get(sym)
+        if df is None:
+            return None
+
+        def get(j):
+            try:
+                d = compute_futures_signals(df, ctx["btc"], ctx["domf"], fd.relaxed_fcfg(self.fcfg, fd.TIERS[j][1]))
+                r = d.iloc[-1]
+                return r if d.index[-1] == self.last_bar_for_print else None
+            except Exception as e:  # noqa: BLE001
+                log.info("%s: sinyal hampir-lolos tier %d gagal: %s", sym, j + 1, e)
+                return None
+        return fd.near_candidate(get, self.last_bar_for_print, dc)
 
     def _clear_pending(self, sym: str) -> None:
         pend = self.store.get("pending_opens", {}) or {}
