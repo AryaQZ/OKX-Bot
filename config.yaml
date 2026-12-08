@@ -211,6 +211,7 @@ futures:
     oi_min_change_24h_pct: -3.0  # blokir entry jika Open Interest USD turun > 3% dalam 24 jam terakhir
     neutral_enabled: true     # Mode NEUTRAL Dual Strict (ADX >= 22, wajib searah BTC 1H+4H & EMA200)
     neutral_adx_min: 22       # syarat kekuatan tren minimum saat pasar NEUTRAL
+    neutral_rsi_short: false  # short RSI(2)>95 saat NEUTRAL dimatikan: rugi di riset IS & OOS. Long RSI & breakout tetap
     neutral_risk_pct: 1.5     # ukuran risiko lebih kecil saat NEUTRAL (1.5% vs 2.5% normal)
     neutral_max_margin_usdt: 35  # margin maks 35 USDT/trade saat NEUTRAL (notional maks 105 USDT @ 3x)
     neutral_breakout_min_vol: 2.0  # breakout LONG saat NEUTRAL: volume wajib > 2.0x rata-rata 20 bar

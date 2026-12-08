@@ -157,8 +157,10 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
             & ((out["btc_up"] & out["btc_4h_up"]) if req_btc else True)
             & (out["adx"] >= neu_adx) & valid
         ).astype(bool)
+        # neutral_rsi_short=false: short RSI(2) di pasar NEUTRAL rugi di riset IS & OOS (17/17 uji ketahanan)
+        neu_pb_s = s_pb if bool(s.get("neutral_rsi_short", True)) else pd.Series(False, index=out.index)
         neu_s = (
-            is_neu & s_pb & out["trend_4h_dn"]
+            is_neu & neu_pb_s & out["trend_4h_dn"]
             & ((c < out["ema200"]) if req_ema200 else True)
             & ((out["btc_dn"] & out["btc_4h_dn"]) if req_btc else True)
             & (out["adx"] >= neu_adx) & valid
@@ -167,6 +169,7 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
         neu_l = pd.Series(False, index=out.index)
         neu_s = pd.Series(False, index=out.index)
         neu_brk_l = pd.Series(False, index=out.index)
+        neu_pb_s = pd.Series(False, index=out.index)
 
     out["is_neutral_sig"] = ((~(main_l | main_s)) & (neu_l | neu_s)).astype(bool)
     out["long_sig"] = (main_l | neu_l).astype(bool)
@@ -208,7 +211,7 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
             main_s & s_brk,
             neu_l & l_pb,
             neu_l & neu_brk_l,
-            neu_s & s_pb,
+            neu_s & neu_pb_s,
         ],
         [
             f"rsi{rsi_p}_dip<{int(rsi_long)}",
@@ -258,6 +261,8 @@ def explain_futures(row, fcfg) -> str:
             if btc_l and bool(row["trend_4h_up"]) and (not req_ema or float(row["close"]) > float(row["ema200"])):
                 return f"netral: tunggu RSI({rsi_p})<{int(s.get('rsi_long', 5))}/Brk"
             if btc_s and bool(row["trend_4h_dn"]) and (not req_ema or float(row["close"]) < float(row["ema200"])):
+                if not bool(s.get("neutral_rsi_short", True)):
+                    return "netral: short RSI dimatikan"
                 return f"netral: tunggu RSI({rsi_p})>{int(s.get('rsi_short', 95))}"
             return "netral: tren BTC/koin blm searah"
         return "pasar netral (tunggu arah)"
