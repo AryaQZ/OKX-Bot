@@ -25,12 +25,13 @@ from .futures_risk import (
     FuturesPosition,
     after_futures_tp1,
     check_futures_intrabar,
+    entry_fcfg_for,
     futures_pnl_at,
     futures_unrealized_pnl,
     on_futures_candle_close,
     plan_futures_entry,
 )
-from .futures_strategy import compute_futures_signals, explain_futures
+from .futures_strategy import btc_wait_reason, compute_futures_signals, explain_futures
 from .notifier import Notifier
 from .state import Store
 
@@ -60,6 +61,9 @@ class FuturesBot:
         self.positions, closed_offline = self.broker.reconcile(self.store.positions())
         for p_closed in closed_offline:
             self._record_external_close(p_closed)
+        # TP1 yang terisi saat bot offline harus terdeteksi DULU (SL ke breakeven, ukuran OCO benar)
+        # sebelum OCO yang hilang dipasang ulang.
+        self._sync_exchange({})
         self._verify_and_heal_algos(force=True)
         self._capital_init()
         self.universe: list[str] = []
@@ -270,35 +274,7 @@ class FuturesBot:
             prices, price_ok = {}, False
 
         # 1) Deteksi jika order server OKX (OCO SL/TP2 atau OCO TP1 parsial) sudah tereksekusi
-        if self.positions:
-            try:
-                live_pos = self.broker.exchange_positions()
-                for sym, p in list(self.positions.items()):
-                    ep = live_pos.get((sym, p.side))
-                    if not ep or ep["contracts"] <= 1e-12:
-                        self._record_external_close(p, fallback_px=prices.get(sym))
-                    elif not p.tp1_done and ep["contracts"] < p.contracts * 0.85:
-                        # OCO #1 (TP1 50%) terisi di server OKX -> geser SL OCO #2 ke breakeven secara atomik!
-                        fill_px, fee_cost = self.broker.last_close_fill(sym, p.side, p.entry_time)
-                        px = fill_px or p.tp1
-                        closed_ct = max(0.0, p.contracts - ep["contracts"])
-                        q_closed = closed_ct * p.ct_val
-                        gross = (px - p.entry_price) * q_closed if p.side == "long" else (p.entry_price - px) * q_closed
-                        p.realized_pnl += (gross - fee_cost)
-                        p.fees_paid += fee_cost
-                        p.contracts = ep["contracts"]
-                        if ep["margin"] > 0:
-                            p.margin = ep["margin"]
-                        p.tp1_algo_id = ""
-                        after_futures_tp1(p, self.fcfg)
-                        self._move_sl_on_exchange(p, current_px=ep.get("mark_px") or prices.get(sym))
-                        console.event(
-                            "TP1", sym,
-                            f"server OKX tutup parsial {p.side.upper()} @ {console.px(px)} · "
-                            f"SL OCO digeser ke {console.px(p.stop)} (breakeven)",
-                        )
-            except ccxt.NetworkError:
-                pass
+        self._sync_exchange(prices)
 
         # 2) Self-healing algo order di server OKX
         self._verify_and_heal_algos(force=False)
@@ -323,6 +299,56 @@ class FuturesBot:
         if price_ok and time.time() - self.last_equity_ts >= EQUITY_EVERY_S:
             self.store.record_equity(self.equity(prices, cash), cash)
             self.last_equity_ts = time.time()
+
+    def _sync_exchange(self, prices: dict[str, float]) -> None:
+        """Samakan posisi lokal dengan posisi nyata OKX: close penuh di server (SL/TP2/manual),
+        TP1 parsial di server, atau sisa kontrak yang berkurang setelah TP1."""
+        if not self.positions:
+            return
+        try:
+            live_pos = self.broker.exchange_positions()
+            gone = [p for s, p in self.positions.items()
+                    if (live_pos.get((s, p.side)) or {}).get("contracts", 0.0) <= 1e-12]
+            if gone:
+                # Konfirmasi ulang: respons API kosong sesaat TIDAK boleh membuat bot membatalkan
+                # OCO & melupakan posisi yang sebenarnya masih terbuka (posisi jadi tanpa SL).
+                time.sleep(2)
+                live_pos = self.broker.exchange_positions()
+        except ccxt.NetworkError:
+            return
+        for sym, p in list(self.positions.items()):
+            ep = live_pos.get((sym, p.side))
+            if not ep or ep["contracts"] <= 1e-12:
+                self._record_external_close(p, fallback_px=prices.get(sym))
+            elif not p.tp1_done and ep["contracts"] < p.contracts * 0.85:
+                # OCO #1 (TP1 50%) terisi di server OKX -> geser SL OCO #2 ke breakeven secara atomik!
+                fill_px, fee_cost = self.broker.last_close_fill(sym, p.side, p.entry_time)
+                px = fill_px or p.tp1
+                closed_ct = max(0.0, p.contracts - ep["contracts"])
+                q_closed = closed_ct * p.ct_val
+                gross = (px - p.entry_price) * q_closed if p.side == "long" else (p.entry_price - px) * q_closed
+                p.realized_pnl += (gross - fee_cost)
+                p.fees_paid += fee_cost
+                p.contracts = ep["contracts"]
+                if ep["margin"] > 0:
+                    p.margin = ep["margin"]
+                self.broker.cancel_algo_orders(sym, p.tp1_algo_id)
+                p.tp1_algo_id = ""
+                after_futures_tp1(p, self.fcfg)
+                self._move_sl_on_exchange(p, current_px=ep.get("mark_px") or prices.get(sym))
+                console.event(
+                    "TP1", sym,
+                    f"server OKX tutup parsial {p.side.upper()} @ {console.px(px)} · "
+                    f"SL OCO digeser ke {console.px(p.stop)} (breakeven)",
+                )
+            elif p.tp1_done and ep["contracts"] < p.contracts * (1.0 - 1e-6):
+                # Sisa posisi berkurang di luar bot (mis. ditutup sebagian manual) -> ukuran OCO disesuaikan
+                log.warning("%s: kontrak di OKX %.6g < catatan bot %.6g -> OCO dipasang ulang sesuai sisa",
+                            sym, ep["contracts"], p.contracts)
+                p.contracts = ep["contracts"]
+                if ep["margin"] > 0:
+                    p.margin = ep["margin"]
+                self._ensure_bracket(p)
 
     def _process_commands(self):
         for action, payload in self.store.pop_commands():
@@ -388,9 +414,12 @@ class FuturesBot:
         self.store.set("dominance", dom_snap)
 
         # ---- update posisi terbuka (trailing & time stop + amend atomik server SL) ----
+        # Hanya SEKALI per candle 1H: "scan sekarang" dari dashboard / restart bot di jam yang
+        # sama tidak boleh menambah bars_held lagi (time stop jadi terlalu cepat).
+        manage = self.store.get("last_managed_bar") != str(bar)
         for sym, p in list(self.positions.items()):
             row = rows.get(sym)
-            if row is None:
+            if row is None or not manage:
                 continue
             old_stop = p.stop
             res = on_futures_candle_close(p, row, fcfg)
@@ -403,6 +432,8 @@ class FuturesBot:
                     console.event("SL", sym, f"SL OCO digeser {console.px(old_stop)} → {console.px(p.stop)} ({tag_sl})")
                 else:
                     self.store.save_position(p)
+        if manage:
+            self.store.set("last_managed_bar", str(bar))
 
         # ---- snapshot scan untuk dashboard ----
         if rows:
@@ -426,6 +457,7 @@ class FuturesBot:
         self._print_analysis(dom_snap, rows)
 
         # ---- entry baru ----
+        self._entry_skip_note, self._last_oi_skips = "", []   # jangan bawa catatan jam sebelumnya
         if cfg.dominance.enabled and domf is None:
             log.warning("Data dominance tidak tersedia -> entry Futures dilewati")
         else:
@@ -439,19 +471,36 @@ class FuturesBot:
         if self.notify.enabled and bool(cfg.telegram.get("hourly_summary", True)):
             self._send_hourly_telegram(dom_snap, rows, eq, cash, btc)
 
+    def _market_mode(self, dom: dict, rows: dict) -> tuple[str, str, str]:
+        """(kind, label, gate): mode dari regime dominance (persis sama dengan aturan strategi)
+        + alasan jika entry arah itu masih tertahan syarat BTC 1H+4H."""
+        st = self.fcfg.strategy
+        sc = int(dom["regime_score"])
+        if sc >= int(st.long_min_regime_score) and not dom["block"]:
+            kind, label = "long", "LONG (Risk-On)"
+        elif sc <= int(st.short_max_regime_score) or dom["block"]:
+            kind, label = "short", "SHORT (Risk-Off)"
+        elif bool(st.get("neutral_enabled", False)):
+            kind, label = "neutral", f"NETRAL (Dual Strict {float(st.get('neutral_risk_pct', 1.5)):g}%)"
+        else:
+            kind, label = "neutral", "NETRAL (tunggu arah)"
+        gate = ""
+        if kind != "neutral" and rows and bool(st.get("require_btc_align", True)):
+            r = next(iter(rows.values()))
+            d = "up" if kind == "long" else "dn"
+            if not (bool(r[f"btc_{d}"]) and bool(r[f"btc_4h_{d}"])):
+                gate = btc_wait_reason(r, d)
+        return kind, label, gate
+
     def _send_hourly_telegram(self, dom: dict | None, rows: dict, eq: float, cash: float, btc=None):
         """Kirim laporan lengkap analisa tiap 1 jam ke Telegram (waktu WIB / UTC+7)."""
         wib = (self.last_bar_for_print + pd.Timedelta(hours=8)).strftime("%d %b %H:%M WIB")
         lines = [f"⏱ FUTURES 1H | {wib}"]
         if dom:
-            sc = dom["regime_score"]
-            neu_mode = "NETRAL (Dual Strict 1.5%)" if bool(self.fcfg.strategy.get("neutral_enabled", False)) else "NETRAL (tunggu arah)"
-            mode = (
-                "LONG (Risk-On)" if sc >= int(self.fcfg.strategy.long_min_regime_score) and not dom["block"]
-                else "SHORT (Risk-Off)" if sc <= int(self.fcfg.strategy.short_max_regime_score) or dom["block"]
-                else neu_mode
-            )
-            lines.append(f"Pasar: {dom['regime']} ({sc:+d}) -> {mode}")
+            _, mode, gate = self._market_mode(dom, rows)
+            lines.append(f"Pasar: {dom['regime']} ({dom['regime_score']:+d}) -> {mode}")
+            if gate:
+                lines.append(f"⚠ Entry tertahan: {gate} (wajib searah BTC 1H+4H)")
             lines.append(f"USDT.D: {dom['usdt_d']:.2f}% | BTC.D: {dom['btc_d']:.2f}%")
 
         # Info BTC 1H & 4H
@@ -463,7 +512,7 @@ class FuturesBot:
             lines.append(f"BTC: {btc_px:,.1f} | Tren 1H: {b1} · 4H: {b4}")
 
         # Info Akun & Statistik
-        ts = self.store.trade_summary()
+        ts = self.store.trade_summary(tz_hours=7)   # "Hari ini" = tanggal WIB (reset 00:00 WIB)
         lines.append(f"Akun: {eq:,.2f} USDT (cash {cash:,.2f}) | Posisi {len(self.positions)}/{self.fcfg.risk.max_open_positions}")
         lines.append(
             f"Stat: Hari ini {ts['today_pnl']:+.2f} | Total {ts['realized_pnl']:+.2f} USDT "
@@ -482,6 +531,10 @@ class FuturesBot:
                     f"• {p.side.upper()} {console.base(sym)} {console.px(p.entry_price)}→{console.px(px)} "
                     f"| {pnl:+.2f} ({pct:+.1f}%) | SL {console.px(p.stop)}{tp1_tag}"
                 )
+
+        skip_note = getattr(self, "_entry_skip_note", "")
+        if skip_note:
+            lines.append(f"\n⏳ ENTRY DILEWATI: {skip_note}")
 
         # Koin yang di-SKIP oleh filter OI jam ini
         skips = getattr(self, "_last_oi_skips", [])
@@ -522,12 +575,15 @@ class FuturesBot:
         if dom:
             col, txt = console.REGIME_TXT.get(dom["regime"], ("d", ""))
             sc = dom["regime_score"]
+            kind, mode, gate = self._market_mode(dom, rows)
             mode_txt = (
-                console.c("▲ MODE LONG (Risk-On)", "g", "b") if sc >= int(self.fcfg.strategy.long_min_regime_score) and not dom["block"]
-                else console.c("▼ MODE SHORT (Risk-Off)", "r", "b") if sc <= int(self.fcfg.strategy.short_max_regime_score) or dom["block"]
-                else console.c("■ NETRAL (tunggu arah)", "d")
+                console.c(f"▲ MODE {mode}", "g", "b") if kind == "long"
+                else console.c(f"▼ MODE {mode}", "r", "b") if kind == "short"
+                else console.c(f"■ {mode}", "d")
             )
             L.append(f" Pasar   : {console.c(dom['regime'], col, 'b')} ({sc:+d}) — {txt}  →  {mode_txt}")
+            if gate:
+                L.append(console.c(f" Tertahan: {gate} (wajib searah BTC 1H+4H)", "y"))
         oi_tag = (
             f" + OI 24j>{float(self.fcfg.strategy.get('oi_min_change_24h_pct', -3.0)):g}%"
             if bool(self.fcfg.strategy.get("oi_filter_enabled", False)) else ""
@@ -566,6 +622,18 @@ class FuturesBot:
         rk = self.fcfg.risk
         if STOP_FUTURES_FILE.exists():
             log.warning("Entry Futures di-PAUSE (file STOP_FUTURES / tombol dashboard)")
+            return
+        self._entry_skip_note = ""
+        max_delay = float(self.fcfg.strategy.get("max_entry_delay_min", 10) or 0)
+        bar_close = self.last_bar_for_print + pd.Timedelta(hours=1)
+        late_min = (pd.Timestamp.now(tz="UTC") - bar_close).total_seconds() / 60.0
+        if max_delay > 0 and late_min > max_delay:
+            sigs = [s for s, r in rows.items() if bool(r["long_sig"]) or bool(r["short_sig"])]
+            log.warning("Entry Futures dilewati: candle %s UTC sudah tutup %.0f menit lalu (> %g mnt)%s",
+                        f"{self.last_bar_for_print:%H:%M}", late_min, max_delay,
+                        f" | sinyal basi: {', '.join(sigs)}" if sigs else "")
+            self._entry_skip_note = (f"candle sudah tutup {late_min:.0f} mnt lalu (> {max_delay:g} mnt)"
+                                     + (f", sinyal basi: {', '.join(console.base(s) for s in sigs)}" if sigs else ""))
             return
         prices = {s: float(r["close"]) for s, r in rows.items()}
         eq = self.equity(prices)
@@ -609,13 +677,7 @@ class FuturesBot:
                     continue
             cash = self.cash()
             price = float(row["close"])
-            entry_fcfg = self.fcfg
-            if bool(row.get("is_neutral_sig", False)):
-                import copy
-                entry_fcfg = copy.deepcopy(self.fcfg)
-                entry_fcfg["risk"]["risk_per_trade_pct"] = float(self.fcfg.strategy.get("neutral_risk_pct", 1.5))
-                entry_fcfg["risk"]["max_margin_usdt"] = float(self.fcfg.strategy.get("neutral_max_margin_usdt", 35.0))
-            plan = plan_futures_entry(side, price, float(row["atr"]), eq, cash, entry_fcfg)
+            plan = plan_futures_entry(side, price, float(row["atr"]), eq, cash, entry_fcfg_for(row, self.fcfg))
             if not plan:
                 log.info("%s: sinyal %s tapi margin tidak layak (cash=%.2f)", sym, side.upper(), cash)
                 continue

@@ -19,7 +19,9 @@ class Notifier:
         if not self.enabled:
             return
         try:
-            requests.post(f"https://api.telegram.org/bot{self.token}/sendMessage",
-                          json={"chat_id": self.chat, "text": text}, timeout=10)
+            r = requests.post(f"https://api.telegram.org/bot{self.token}/sendMessage",
+                              json={"chat_id": self.chat, "text": text}, timeout=10)
+            if not r.ok:
+                log.warning("Telegram ditolak (%s): %s", r.status_code, r.text[:200])
         except Exception as e:  # noqa: BLE001
             log.warning("Telegram gagal: %s", e)

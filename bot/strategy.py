@@ -59,12 +59,9 @@ def compute_signals(df: pd.DataFrame, btc: pd.DataFrame | None, domf: pd.DataFra
     vol_avg = ta.sma(v, 20)
     out["vol_ratio"] = v / vol_avg
 
-    # ---- trend 4H (hanya bar 4H yang sudah tutup) ----
+    # ---- trend 4H (bar 4H terakhir yang sudah tutup, tanpa lag ekstra) ----
     h4 = ta.higher_tf(df, "4h")
-    h4_up = (h4["close"] > ta.ema(h4["close"], s.ema_4h)).shift(1)
-    # bar 4H berlabel T baru tutup di T+4h -> berlaku untuk bar 1H mulai T+4h
-    h4_up.index = h4_up.index + pd.Timedelta(hours=4)
-    out["trend_4h"] = h4_up.astype("boolean").reindex(out.index, method="ffill").fillna(False).astype(bool)
+    out["trend_4h"] = ta.htf_to_ltf(h4["close"] > ta.ema(h4["close"], s.ema_4h), out.index)
 
     # ---- trigger momentum ----
     macd_x = ta.crossed_above(hist, 0) | ta.crossed_above(hist, 0).shift(1, fill_value=False)

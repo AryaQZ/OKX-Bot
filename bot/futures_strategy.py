@@ -43,15 +43,11 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
     out["prior_high"] = h.shift(1).rolling(brk_lb).max()
     out["prior_low"] = l.shift(1).rolling(brk_lb).min()
 
-    # ---- trend 4H (hanya bar 4H yang sudah tutup -> bebas look-ahead) ----
+    # ---- trend 4H (bar 4H terakhir yang sudah tutup -> bebas look-ahead, tanpa lag ekstra) ----
     h4 = ta.higher_tf(df, "4h")
     h4_ema = ta.ema(h4["close"], s.get("ema_4h", 21))
-    h4_up = (h4["close"] > h4_ema).shift(1)
-    h4_up.index = h4_up.index + pd.Timedelta(hours=4)
-    h4_dn = (h4["close"] < h4_ema).shift(1)
-    h4_dn.index = h4_dn.index + pd.Timedelta(hours=4)
-    out["trend_4h_up"] = h4_up.astype("boolean").reindex(out.index, method="ffill").fillna(False).astype(bool)
-    out["trend_4h_dn"] = h4_dn.astype("boolean").reindex(out.index, method="ffill").fillna(False).astype(bool)
+    out["trend_4h_up"] = ta.htf_to_ltf(h4["close"] > h4_ema, out.index)
+    out["trend_4h_dn"] = ta.htf_to_ltf(h4["close"] < h4_ema, out.index)
 
     # ---- konteks BTC (1H & 4H) ----
     if btc is not None and len(btc):
@@ -61,12 +57,8 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
         out["btc_dn"] = (bc < btc_ema50).fillna(False)
         btc_h4 = ta.higher_tf(btc, "4h")
         btc_h4_ema = ta.ema(btc_h4["close"], s.get("ema_4h", 21))
-        bh4_up = (btc_h4["close"] > btc_h4_ema).shift(1)
-        bh4_up.index = bh4_up.index + pd.Timedelta(hours=4)
-        bh4_dn = (btc_h4["close"] < btc_h4_ema).shift(1)
-        bh4_dn.index = bh4_dn.index + pd.Timedelta(hours=4)
-        out["btc_4h_up"] = bh4_up.astype("boolean").reindex(out.index, method="ffill").fillna(False).astype(bool)
-        out["btc_4h_dn"] = bh4_dn.astype("boolean").reindex(out.index, method="ffill").fillna(False).astype(bool)
+        out["btc_4h_up"] = ta.htf_to_ltf(btc_h4["close"] > btc_h4_ema, out.index)
+        out["btc_4h_dn"] = ta.htf_to_ltf(btc_h4["close"] < btc_h4_ema, out.index)
         ratio = c / bc
         ratio_ema = ta.ema(ratio, 20)
         out["rs_up"] = (ratio > ratio_ema) & (ratio.diff(3) > 0)
@@ -151,8 +143,10 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
     if bool(s.get("neutral_enabled", False)) and has_dom:
         neu_adx = float(s.get("neutral_adx_min", 22))
         is_neu = (out["regime_score"] == 0) & (~out["dom_block"]) & (~out["usdt_spike"])
+        neu_brk_vol = float(s.get("neutral_breakout_min_vol", 2.0))
+        neu_brk_adx = float(s.get("neutral_breakout_adx_min", 25))
         neu_brk_l = (
-            (c > out["prior_high"]) & (out["vol_ratio"] > 2.0) & (out["adx"] >= 25)
+            (c > out["prior_high"]) & (out["vol_ratio"] > neu_brk_vol) & (out["adx"] >= neu_brk_adx)
             & (out["pdi"] > out["mdi"]) & (out["rsi14"] < float(s.get("breakout_rsi14_max", 72)))
             & out["rs_up"]
         )
@@ -229,6 +223,12 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
     return out
 
 
+def btc_wait_reason(row, d: str) -> str:
+    """Sebut timeframe BTC mana yang belum searah (1H = close vs EMA50, 4H = close vs EMA21)."""
+    miss = [tf for tf, ok in (("1H", bool(row[f"btc_{d}"])), ("4H", bool(row[f"btc_4h_{d}"]))) if not ok]
+    return f"BTC {'+'.join(miss)} belum {'naik' if d == 'up' else 'turun'}"
+
+
 def explain_futures(row, fcfg) -> str:
     """Alasan singkat kenapa koin belum ada sinyal LONG / SHORT."""
     s = fcfg.strategy
@@ -262,13 +262,13 @@ def explain_futures(row, fcfg) -> str:
         return "pasar netral (tunggu arah)"
     if can_l:
         if req_btc and not (bool(row["btc_up"]) and bool(row["btc_4h_up"])):
-            return "BTC belum tren naik"
+            return btc_wait_reason(row, "up")
         if not bool(row["trend_4h_up"]) or (req_ema and float(row["close"]) <= float(row["ema200"])):
             return "tren koin belum naik"
         return f"tunggu RSI({rsi_p})<{int(s.get('rsi_long', 5))}" + (" / Breakout" if brk_l else "")
     if can_s:
         if req_btc and not (bool(row["btc_dn"]) and bool(row["btc_4h_dn"])):
-            return "BTC belum tren turun"
+            return btc_wait_reason(row, "dn")
         if not bool(row["trend_4h_dn"]) or (req_ema and float(row["close"]) >= float(row["ema200"])):
             return "tren koin belum turun"
         return f"tunggu RSI({rsi_p})>{int(s.get('rsi_short', 95))}" + (" / Breakdown" if brk_s else "")

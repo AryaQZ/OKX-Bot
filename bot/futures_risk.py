@@ -52,6 +52,18 @@ class FuturesPosition:
         return cls(**d)
 
 
+def entry_fcfg_for(row, fcfg):
+    """Config sizing untuk 1 sinyal: sinyal mode NEUTRAL memakai risiko & margin maks yang lebih kecil."""
+    if not bool(row.get("is_neutral_sig", False)):
+        return fcfg
+    import copy
+    st = fcfg.strategy
+    out = copy.deepcopy(fcfg)
+    out["risk"]["risk_per_trade_pct"] = float(st.get("neutral_risk_pct", 1.5))
+    out["risk"]["max_margin_usdt"] = float(st.get("neutral_max_margin_usdt", 35.0))
+    return out
+
+
 def plan_futures_entry(side: str, price: float, atr: float, equity: float,
                        free_cash: float, fcfg):
     """Return dict sizing {notional, margin, stop, r, tp1, tp2} atau None jika tidak layak."""

@@ -17,6 +17,7 @@ from .futures_risk import (
     FuturesPosition,
     after_futures_tp1,
     check_futures_intrabar,
+    entry_fcfg_for,
     futures_unrealized_pnl,
     on_futures_candle_close,
     plan_futures_entry,
@@ -165,7 +166,7 @@ def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbos
             if len(positions) >= int(rk.max_open_positions):
                 break
             entry = float(row["close"]) * (1.0 + slip if side == "long" else 1.0 - slip)
-            plan = plan_futures_entry(side, entry, float(row["atr"]), equity, cash, fcfg)
+            plan = plan_futures_entry(side, entry, float(row["atr"]), equity, cash, entry_fcfg_for(row, fcfg))
             if not plan:
                 continue
             entry_fee = plan["notional"] * fee

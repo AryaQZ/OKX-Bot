@@ -77,13 +77,15 @@ class Store:
         r = self.db.execute("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE exit_time >= ?", (since,))
         return float(r.fetchone()[0])
 
-    def trade_summary(self) -> dict:
+    def trade_summary(self, tz_hours: int = 7) -> dict:
+        """Ringkasan trade. 'today_pnl' = hari ini menurut zona waktu tz_hours (default WIB, UTC+7)."""
+        shift = f"{int(tz_hours):+d} hours"
         r = self.db.execute("""SELECT COUNT(*), COALESCE(SUM(pnl),0),
                    COALESCE(SUM(CASE WHEN pnl>0 THEN pnl END),0),
                    COALESCE(SUM(CASE WHEN pnl<=0 THEN pnl END),0),
                    COALESCE(SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END),0),
-                   COALESCE(SUM(CASE WHEN date(exit_time)=date('now') THEN pnl END),0)
-                   FROM trades""").fetchone()
+                   COALESCE(SUM(CASE WHEN date(exit_time, ?)=date('now', ?) THEN pnl END),0)
+                   FROM trades""", (shift, shift)).fetchone()
         n, total, gw, gl, wins, today = r
         return {"trades": n, "realized_pnl": total, "today_pnl": today,
                 "win_rate": wins / n * 100 if n else 0.0,

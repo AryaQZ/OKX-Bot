@@ -213,6 +213,10 @@ futures:
     neutral_adx_min: 22       # syarat kekuatan tren minimum saat pasar NEUTRAL
     neutral_risk_pct: 1.5     # ukuran risiko lebih kecil saat NEUTRAL (1.5% vs 2.5% normal)
     neutral_max_margin_usdt: 35  # margin maks 35 USDT/trade saat NEUTRAL (notional maks 105 USDT @ 3x)
+    neutral_breakout_min_vol: 2.0  # breakout LONG saat NEUTRAL: volume wajib > 2.0x rata-rata 20 bar
+    neutral_breakout_adx_min: 25   # breakout LONG saat NEUTRAL: ADX >= 25 (lebih ketat dari breakout normal 22)
+    max_entry_delay_min: 10   # entry baru hanya <= 10 menit setelah candle 1H tutup (cegah entry sinyal basi
+                              # saat bot baru start di tengah jam / tombol "scan sekarang"); 0 = tanpa batas
   risk:
     leverage: 3               # Isolated Margin 3x (likuidasi ~30-32%, jauh di luar SL maks 7%)
     risk_per_trade_pct: 2.5   # risiko maks 2.5% equity per trade (~4.1 USDT @ 165 USDT) jika kena SL

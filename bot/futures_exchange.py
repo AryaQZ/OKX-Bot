@@ -574,6 +574,9 @@ class OkxFuturesBroker:
         if not positions:
             return {}, []
         live = self.exchange_positions()
+        if any(not live.get((s, p.side)) for s, p in positions.items()):
+            time.sleep(2)   # konfirmasi ulang sebelum menganggap posisi sudah tertutup
+            live = self.exchange_positions()
         keep, closed = {}, []
         for sym, p in positions.items():
             ep = live.get((sym, p.side))
@@ -583,7 +586,8 @@ class OkxFuturesBroker:
                 self.cancel_algo_orders(sym, p.sl_algo_id, getattr(p, "tp1_algo_id", ""))
                 closed.append(p)
                 continue
-            p.contracts = min(p.contracts, ep["contracts"])
+            # Jumlah kontrak TIDAK dipotong di sini: jika TP1 terisi saat bot offline, selisihnya
+            # dideteksi oleh FuturesBot._sync_exchange (SL digeser ke breakeven + PnL parsial dicatat).
             if ep["margin"] > 0:
                 p.margin = ep["margin"]
             keep[sym] = p

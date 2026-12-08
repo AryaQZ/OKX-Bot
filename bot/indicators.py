@@ -71,8 +71,20 @@ def crossed_below(a: pd.Series, b) -> pd.Series:
 
 
 def higher_tf(df: pd.DataFrame, rule: str = "4h") -> pd.DataFrame:
-    """Resample 1H -> 4H. Hanya bar 4H yang SUDAH tutup yang di-forward-fill ke 1H
-    (shift 1) supaya tidak ada look-ahead bias."""
+    """Resample 1H -> 4H (label = jam buka bar 4H). Pakai `htf_to_ltf` untuk memetakan
+    hasilnya kembali ke 1H tanpa look-ahead."""
     agg = df.resample(rule, label="left", closed="left").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna()
     return agg
+
+
+def htf_to_ltf(flag: pd.Series, index: pd.DatetimeIndex, rule: str = "4h", base: str = "1h") -> pd.Series:
+    """Petakan nilai bar HTF (label jam buka) ke index LTF (label jam buka) tanpa look-ahead.
+
+    Bar 4H [T, T+4h) tutup bersamaan dengan bar 1H berlabel T+3h, jadi nilainya baru
+    dipakai mulai bar 1H T+3h. Bar 4H yang belum lengkap (berjalan) labelnya jatuh
+    setelah bar 1H terakhir sehingga tidak pernah terpakai.
+    """
+    s = flag.copy()
+    s.index = s.index + (pd.Timedelta(rule) - pd.Timedelta(base))
+    return s.astype("boolean").reindex(index, method="ffill").fillna(False).astype(bool)

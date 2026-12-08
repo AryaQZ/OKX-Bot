@@ -245,13 +245,15 @@ class Bot:
                 self._finish_pending(sym, cancel=True)
 
     def _finish_pending(self, sym: str, cancel: bool):
-        o = self.pending.pop(sym)
-        self.store.set("pending_orders", self.pending)
+        o = self.pending[sym]
         try:
             qty, avg, cost = self.broker.cancel_limit(o)
         except Exception as e:  # noqa: BLE001
-            log.error("%s: cancel limit gagal: %s", sym, e)
+            # Order tetap dilacak: jika dilepas sekarang lalu terisi di OKX, koinnya tidak punya stop.
+            log.error("%s: cancel limit gagal (dicoba lagi di loop berikutnya): %s", sym, e)
             return
+        self.pending.pop(sym, None)
+        self.store.set("pending_orders", self.pending)
         if qty > 0:   # terisi sebagian -> tetap dikelola sebagai posisi
             self._open_position(sym, qty, avg, cost, o["meta"])
 
@@ -309,9 +311,13 @@ class Bot:
         self.store.set("dominance", dom_snap)
 
         # ---- exit / update posisi terbuka ----
+        # Hanya SEKALI per candle: analisa yang diulang (gangguan jaringan, restart, scan dashboard)
+        # tidak boleh menambah bars_held lagi (time stop jadi terlalu cepat).
+        bar_key = str(self.last_bar_for_print)
+        manage = self.store.get("last_managed_bar") != bar_key
         for sym, p in list(self.positions.items()):
             row = rows.get(sym)
-            if row is None:
+            if row is None or not manage:
                 continue
             res = on_candle_close(p, row, cfg)
             if res:
@@ -321,6 +327,8 @@ class Bot:
                 log.info("HOLD %s | close=%.6g stop=%.6g peak=%d %s | bars=%d%s", sym, row["close"],
                          p.stop, row["peak_score"], row["peak_flags"], p.bars_held,
                          " | TIGHT" if p.tight else "")
+        if manage:
+            self.store.set("last_managed_bar", bar_key)
 
         # ---- snapshot scan untuk dashboard ----
         if rows:
@@ -440,6 +448,14 @@ class Bot:
             log.error("%s: SELL gagal: %s", p.symbol, e)
             return
         if sold <= 0:
+            if fraction is None and p.qty * price >= max(float(self.cfg.risk.min_order_usdt), 1.0):
+                # Bukan debu: saldo koin belum bebas (terkunci order lain / respons saldo kosong).
+                # Posisi TETAP dikelola (stop tetap aktif) dan dicoba jual lagi di loop berikutnya.
+                log.error("%s: SELL %s tidak terisi (saldo koin tidak bebas?) -> posisi tetap dikelola, "
+                          "dicoba lagi", p.symbol, reason)
+                console.event("GAGAL", p.symbol, f"SELL {reason} tidak terisi -> dicoba lagi")
+                self.store.save_position(p)
+                return
             if fraction is None:   # sisa debu di bawah min order -> anggap selesai
                 log.warning("%s: sisa %.8f di bawah minimum order -> posisi ditutup (debu tertinggal)",
                             p.symbol, p.qty)
