@@ -144,12 +144,43 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
         reg_s = reg_s & out["btc_dn"] & out["btc_4h_dn"]
 
     valid = out["atr"].notna() & out["ema200"].notna() & out["rsi"].notna() & (out["vol_ratio"] > min_vol)
-    out["long_sig"] = (l_trig & reg_l & valid).astype(bool)
-    out["short_sig"] = (s_trig & reg_s & valid).astype(bool)
+    main_l = (l_trig & reg_l & valid).astype(bool)
+    main_s = (s_trig & reg_s & valid).astype(bool)
 
-    # Skor ranking kandidat (jika >1 sinyal di bar yang sama)
+    # ---- Engine Mode NEUTRAL (Dual Strict: ADX >= 22, tetap wajib searah BTC 1H+4H & EMA200) ----
+    if bool(s.get("neutral_enabled", False)) and has_dom:
+        neu_adx = float(s.get("neutral_adx_min", 22))
+        is_neu = (out["regime_score"] == 0) & (~out["dom_block"]) & (~out["usdt_spike"])
+        neu_brk_l = (
+            (c > out["prior_high"]) & (out["vol_ratio"] > 2.0) & (out["adx"] >= 25)
+            & (out["pdi"] > out["mdi"]) & (out["rsi14"] < float(s.get("breakout_rsi14_max", 72)))
+            & out["rs_up"]
+        )
+        neu_l = (
+            is_neu & (l_pb | neu_brk_l) & out["trend_4h_up"]
+            & ((c > out["ema200"]) if req_ema200 else True)
+            & ((out["btc_up"] & out["btc_4h_up"]) if req_btc else True)
+            & (out["adx"] >= neu_adx) & valid
+        ).astype(bool)
+        neu_s = (
+            is_neu & s_pb & out["trend_4h_dn"]
+            & ((c < out["ema200"]) if req_ema200 else True)
+            & ((out["btc_dn"] & out["btc_4h_dn"]) if req_btc else True)
+            & (out["adx"] >= neu_adx) & valid
+        ).astype(bool)
+    else:
+        neu_l = pd.Series(False, index=out.index)
+        neu_s = pd.Series(False, index=out.index)
+        neu_brk_l = pd.Series(False, index=out.index)
+
+    out["is_neutral_sig"] = ((~(main_l | main_s)) & (neu_l | neu_s)).astype(bool)
+    out["long_sig"] = (main_l | neu_l).astype(bool)
+    out["short_sig"] = (main_s | neu_s).astype(bool)
+
+    # Skor ranking kandidat (jika >1 sinyal di bar yang sama; sinyal utama selalu diprioritaskan)
     out["long_score"] = (
         2 * out["long_sig"].astype(int)
+        + 3 * main_l.astype(int)
         + out["trend_4h_up"].astype(int)
         + (c > out["ema200"]).astype(int)
         + out["btc_up"].astype(int)
@@ -159,6 +190,7 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
     )
     out["short_score"] = (
         2 * out["short_sig"].astype(int)
+        + 3 * main_s.astype(int)
         + out["trend_4h_dn"].astype(int)
         + (c < out["ema200"]).astype(int)
         + out["btc_dn"].astype(int)
@@ -175,16 +207,22 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
     rsi_p = int(s.get("rsi_period", 2))
     out["trigger"] = np.select(
         [
-            out["long_sig"] & l_pb,
-            out["long_sig"] & l_brk,
-            out["short_sig"] & s_pb,
-            out["short_sig"] & s_brk,
+            main_l & l_pb,
+            main_l & l_brk,
+            main_s & s_pb,
+            main_s & s_brk,
+            neu_l & l_pb,
+            neu_l & neu_brk_l,
+            neu_s & s_pb,
         ],
         [
             f"rsi{rsi_p}_dip<{int(rsi_long)}",
             f"breakout{brk_lb}",
             f"rsi{rsi_p}_rip>{int(rsi_short)}",
             f"breakdown{brk_lb}",
+            f"neu_rsi{rsi_p}<{int(rsi_long)}",
+            f"neu_brk{brk_lb}",
+            f"neu_rsi{rsi_p}>{int(rsi_short)}",
         ],
         "",
     )
@@ -206,10 +244,22 @@ def explain_futures(row, fcfg) -> str:
     s_max = int(s.get("short_max_regime_score", -1))
     can_l = reg >= l_min and not bool(row["dom_block"])
     can_s = reg <= s_max or bool(row.get("usdt_spike", False))
-    if not can_l and not can_s:
-        return "pasar netral (tunggu arah)"
     req_btc = bool(s.get("require_btc_align", True))
     req_ema = bool(s.get("require_ema200", True))
+
+    if not can_l and not can_s:
+        if bool(s.get("neutral_enabled", False)) and not bool(row["dom_block"]) and not bool(row.get("usdt_spike", False)):
+            neu_adx = float(s.get("neutral_adx_min", 22))
+            if float(row.get("adx", 0) or 0) < neu_adx:
+                return f"netral: ADX<{int(neu_adx)}"
+            btc_l = bool(row["btc_up"]) and bool(row["btc_4h_up"])
+            btc_s = bool(row["btc_dn"]) and bool(row["btc_4h_dn"])
+            if btc_l and bool(row["trend_4h_up"]) and (not req_ema or float(row["close"]) > float(row["ema200"])):
+                return f"netral: tunggu RSI({rsi_p})<{int(s.get('rsi_long', 5))}/Brk"
+            if btc_s and bool(row["trend_4h_dn"]) and (not req_ema or float(row["close"]) < float(row["ema200"])):
+                return f"netral: tunggu RSI({rsi_p})>{int(s.get('rsi_short', 95))}"
+            return "netral: tren BTC/koin blm searah"
+        return "pasar netral (tunggu arah)"
     if can_l:
         if req_btc and not (bool(row["btc_up"]) and bool(row["btc_4h_up"])):
             return "BTC belum tren naik"

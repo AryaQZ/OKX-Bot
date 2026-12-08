@@ -445,10 +445,11 @@ class FuturesBot:
         lines = [f"⏱ FUTURES 1H | {wib}"]
         if dom:
             sc = dom["regime_score"]
+            neu_mode = "NETRAL (Dual Strict 1.5%)" if bool(self.fcfg.strategy.get("neutral_enabled", False)) else "NETRAL (tunggu arah)"
             mode = (
                 "LONG (Risk-On)" if sc >= int(self.fcfg.strategy.long_min_regime_score) and not dom["block"]
                 else "SHORT (Risk-Off)" if sc <= int(self.fcfg.strategy.short_max_regime_score) or dom["block"]
-                else "NETRAL (tunggu arah)"
+                else neu_mode
             )
             lines.append(f"Pasar: {dom['regime']} ({sc:+d}) -> {mode}")
             lines.append(f"USDT.D: {dom['usdt_d']:.2f}% | BTC.D: {dom['btc_d']:.2f}%")
@@ -608,7 +609,13 @@ class FuturesBot:
                     continue
             cash = self.cash()
             price = float(row["close"])
-            plan = plan_futures_entry(side, price, float(row["atr"]), eq, cash, self.fcfg)
+            entry_fcfg = self.fcfg
+            if bool(row.get("is_neutral_sig", False)):
+                import copy
+                entry_fcfg = copy.deepcopy(self.fcfg)
+                entry_fcfg["risk"]["risk_per_trade_pct"] = float(self.fcfg.strategy.get("neutral_risk_pct", 1.5))
+                entry_fcfg["risk"]["max_margin_usdt"] = float(self.fcfg.strategy.get("neutral_max_margin_usdt", 35.0))
+            plan = plan_futures_entry(side, price, float(row["atr"]), eq, cash, entry_fcfg)
             if not plan:
                 log.info("%s: sinyal %s tapi margin tidak layak (cash=%.2f)", sym, side.upper(), cash)
                 continue

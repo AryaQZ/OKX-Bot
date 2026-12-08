@@ -209,6 +209,10 @@ futures:
     min_vol_ratio: 0.5
     oi_filter_enabled: true   # filter data derivatif OKX gratis: hindari entry saat OI baru rontok/likuidasi
     oi_min_change_24h_pct: -3.0  # blokir entry jika Open Interest USD turun > 3% dalam 24 jam terakhir
+    neutral_enabled: true     # Mode NEUTRAL Dual Strict (ADX >= 22, wajib searah BTC 1H+4H & EMA200)
+    neutral_adx_min: 22       # syarat kekuatan tren minimum saat pasar NEUTRAL
+    neutral_risk_pct: 1.5     # ukuran risiko lebih kecil saat NEUTRAL (1.5% vs 2.5% normal)
+    neutral_max_margin_usdt: 35  # margin maks 35 USDT/trade saat NEUTRAL (notional maks 105 USDT @ 3x)
   risk:
     leverage: 3               # Isolated Margin 3x (likuidasi ~30-32%, jauh di luar SL maks 7%)
     risk_per_trade_pct: 2.5   # risiko maks 2.5% equity per trade (~4.1 USDT @ 165 USDT) jika kena SL
