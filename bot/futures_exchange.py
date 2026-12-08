@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import secrets
 import time
+from decimal import Decimal
 
 import ccxt
 import pandas as pd
@@ -142,9 +143,12 @@ class FuturesMarketData:
             df = pd.concat([old, df]) if len(df) else old
             df = df[~df.index.duplicated(keep="last")].sort_index()
         df.index = pd.to_datetime(df.index, utc=True)
+        now = pd.Timestamp.now(tz="UTC")
+        # Candle yang masih berjalan JANGAN masuk cache: run berikutnya hanya mengambil bar yang lebih
+        # baru, jadi bar setengah jadi itu akan tersimpan permanen dan merusak backtest.
+        df = df[df.index + pd.Timedelta(milliseconds=TF_MS[tf]) <= now]
         df.to_csv(cache)
         start = pd.Timestamp(now_ms - days * 86_400_000, unit="ms", tz="UTC")
-        now = pd.Timestamp.now(tz="UTC")
         return df[(df.index >= start) & (df.index + pd.Timedelta(milliseconds=TF_MS[tf]) <= now)]
 
     def last_prices(self, symbols: list[str], tries: int = 6) -> dict[str, float]:
@@ -239,10 +243,14 @@ class OkxFuturesBroker:
         return m, ct_val, min_ct
 
     def fmt_contracts(self, symbol: str, qty: float) -> tuple[str, float]:
-        """Format jumlah kontrak persis sesuai lotSz OKX (string & float)."""
+        """Format jumlah kontrak persis sesuai lotSz OKX (string & float).
+        Di bawah 1 lot -> ("0", 0.0). ccxt melempar InvalidOrder untuk hasil 0, bukan mengembalikan 0."""
         if qty <= 0:
             return "0", 0.0
-        s = str(self.ex.amount_to_precision(symbol, qty))
+        try:
+            s = str(self.ex.amount_to_precision(symbol, qty))
+        except ccxt.InvalidOrder:
+            return "0", 0.0
         return s, float(s)
 
     def ensure_leverage(self, symbol: str, side: str, leverage: float) -> float:
@@ -320,7 +328,14 @@ class OkxFuturesBroker:
             lambda: self.ex.create_order(symbol, "market", order_side, contracts, None, params),
             clid,
         )
-        o = self._wait(oid, symbol)
+        # Order SUDAH diterima OKX. Error apa pun setelah titik ini = hasil tidak diketahui (bukan ditolak),
+        # jadi dilempar sebagai NetworkError agar bot menyimpan pending_opens & mengadopsi posisinya.
+        try:
+            o = self._wait(oid, symbol)
+        except ccxt.NetworkError:
+            raise
+        except Exception as e:  # noqa: BLE001  mis. OrderNotFound (51603) sesaat setelah order dibuat
+            raise ccxt.NetworkError(f"{symbol}: status order {oid} belum terbaca: {e}") from e
         filled, avg, fee_cost = self._fill_info(o, price)
         if o.get("status") != "closed":
             log.warning("%s: market OPEN %s status=%s, terisi %.4f/%.4f kontrak",
@@ -355,32 +370,49 @@ class OkxFuturesBroker:
         return filled, avg, fee_cost
 
     # ---------------- server-side 2-OCO Exit Protection (SL + TP1 & SL + TP2) ----------------
-    def cancel_algo_orders(self, symbol: str, *algo_ids: str) -> None:
+    @staticmethod
+    def inst_id(symbol: str) -> str:
+        """instId OKX tanpa butuh market aktif (koin yang sudah delisting hilang dari ex.markets)."""
+        base, rest = symbol.split("/", 1)
+        quote = rest.split(":", 1)[0]
+        return f"{base}-{quote}-SWAP"
+
+    def cancel_algo_orders(self, symbol: str, *algo_ids: str) -> bool:
+        """Batalkan algo order. Return True jika OKX menerima pembatalan (atau tidak ada yang dibatalkan)."""
         ids = [str(a) for a in algo_ids if a]
         if not ids:
-            return
-        m = self.ex.market(symbol)
-        payload = [{"algoId": aid, "instId": m["id"]} for aid in ids]
+            return True
         try:
-            self.ex.private_post_trade_cancel_algos(payload)
-        except Exception as e:  # noqa: BLE001
-            log.info("%s: cancel algo %s dilewati (%s)", symbol, ids, e)
+            iid = self.ex.market(symbol)["id"]
+        except Exception:  # noqa: BLE001  (delisting -> BadSymbol: jangan sampai crash)
+            iid = self.inst_id(symbol)
+        payload = [{"algoId": aid, "instId": iid} for aid in ids]
+        for attempt in range(2):
+            try:
+                self.ex.private_post_trade_cancel_algos(payload)
+                return True
+            except ccxt.NetworkError as e:
+                log.info("%s: cancel algo %s gagal jaringan (%s), coba lagi", symbol, ids, e)
+                time.sleep(1)
+            except Exception as e:  # noqa: BLE001  (sudah tereksekusi / sudah batal)
+                log.info("%s: cancel algo %s dilewati (%s)", symbol, ids, e)
+                return True
+        return False
 
     def pending_algo_ids(self, symbol: str | None = None) -> set[str]:
-        """Ambil daftar algoId OCO & conditional yang benar-benar masih aktif di server OKX."""
+        """Ambil daftar algoId OCO & conditional yang benar-benar masih aktif di server OKX.
+        Melempar exception jika salah satu query gagal: daftar sebagian TIDAK boleh dianggap lengkap,
+        karena OCO yang sehat akan dikira hilang lalu dibatalkan/dipasang ganda."""
         ids: set[str] = set()
         inst_id = self.ex.market(symbol)["id"] if symbol else None
         for otype in ("oco", "conditional"):
-            params = {"instType": "SWAP", "ordType": otype}
+            params = {"instType": "SWAP", "ordType": otype, "limit": "100"}
             if inst_id:
                 params["instId"] = inst_id
-            try:
-                data = retry(self.ex.private_get_trade_orders_algo_pending, params).get("data") or []
-                for row in data:
-                    if row.get("algoId"):
-                        ids.add(str(row["algoId"]))
-            except Exception as e:  # noqa: BLE001
-                log.info("gagal baca pending algo (%s): %s", otype, e)
+            data = retry(self.ex.private_get_trade_orders_algo_pending, params).get("data") or []
+            for row in data:
+                if row.get("algoId"):
+                    ids.add(str(row["algoId"]))
         return ids
 
     def _place_single_oco(self, symbol: str, side: str, sz_str: str, stop_price: float,
@@ -445,8 +477,11 @@ class OkxFuturesBroker:
         can_split = (not tp1_done) and (tp1_price is not None) and (0.0 < tp1_fraction < 1.0)
         if can_split:
             s1_str, s1_val = self.fmt_contracts(symbol, tot_val * tp1_fraction)
-            s2_str, s2_val = self.fmt_contracts(symbol, tot_val - s1_val)
-            if s1_val >= min_ct and s2_val >= min_ct:
+            # Sisa dihitung dengan Decimal dari string lot: float (0.21-0.1=0.10999..) memotong 1 lot
+            # sehingga sebagian posisi tidak punya SL/TP di server.
+            s2_dec = Decimal(tot_str) - Decimal(s1_str)
+            s2_str, s2_val = format(s2_dec.normalize(), "f"), float(s2_dec)
+            if s1_val >= min_ct and s2_val >= min_ct and Decimal(s1_str) + s2_dec == Decimal(tot_str):
                 # Pasang OCO #2 (SL+TP2) dan OCO #1 (SL+TP1) sehingga sz1 + sz2 == tot_val
                 tp1_id = self._place_single_oco(symbol, side, s1_str, stop_price, tp1_price)
                 main_id = self._place_single_oco(symbol, side, s2_str, stop_price, tp2_price)
@@ -481,8 +516,9 @@ class OkxFuturesBroker:
         return False
 
     # ---------------- posisi aktif & histori real OKX ----------------
-    def exchange_positions(self) -> dict[tuple[str, str], dict]:
-        """Return map {(symbol, side): {side, contracts, avg_px, margin, upl, liq_px, mark_px}}."""
+    def exchange_positions(self, any_margin: bool = False) -> dict[tuple[str, str], dict]:
+        """Return map {(symbol, side): {side, contracts, avg_px, margin, upl, liq_px, mark_px}}.
+        Default hanya posisi ISOLATED (milik bot). any_margin=True juga menyertakan posisi cross."""
         raw = retry(self.ex.private_get_account_positions, {"instType": "SWAP"}).get("data") or []
         by_id = {m["id"]: sym for sym, m in self.ex.markets.items() if m.get("swap")}
         out = {}
@@ -490,6 +526,8 @@ class OkxFuturesBroker:
             pos_sz = float(r.get("pos") or 0.0)
             if abs(pos_sz) <= 1e-12:
                 continue
+            if not any_margin and str(r.get("mgnMode") or "isolated") != "isolated":
+                continue   # bot hanya trading isolated; posisi cross (manual) jangan sampai menimpa data bot
             sym = by_id.get(r.get("instId"))
             if not sym:
                 continue

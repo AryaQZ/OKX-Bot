@@ -142,7 +142,8 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
     # ---- Engine Mode NEUTRAL (Dual Strict: ADX >= 22, tetap wajib searah BTC 1H+4H & EMA200) ----
     if bool(s.get("neutral_enabled", False)) and has_dom:
         neu_adx = float(s.get("neutral_adx_min", 22))
-        is_neu = (out["regime_score"] == 0) & (~out["dom_block"]) & (~out["usdt_spike"])
+        # regime "N/A" = data dominance basi/hilang (skor diisi 0): itu BUKAN pasar netral -> jangan trading
+        is_neu = (out["regime_score"] == 0) & (out["regime"] != "N/A") & (~out["dom_block"]) & (~out["usdt_spike"])
         neu_brk_vol = float(s.get("neutral_breakout_min_vol", 2.0))
         neu_brk_adx = float(s.get("neutral_breakout_adx_min", 25))
         neu_brk_l = (

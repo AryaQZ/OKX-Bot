@@ -126,6 +126,32 @@ def cmd_status(cfg, args):
 # =====================================================================
 #  Perintah FUTURES (OKX USDT Perpetual SWAP - terpisah dari Spot)
 # =====================================================================
+_LOCK_HANDLES: list = []
+
+
+LOCK_HELD_EXIT = 75
+
+
+def _single_instance_lock(name: str) -> None:
+    """Cegah 2 proses bot yang sama berjalan bersamaan (berbagi DB state & akun = order ganda)."""
+    from bot.config import DATA_DIR
+    DATA_DIR.mkdir(exist_ok=True)
+    fh = open(DATA_DIR / f"{name}.lock", "a+")
+    try:
+        try:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except ImportError:   # Windows
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        print(f"Bot {name} SUDAH berjalan di proses lain (lock {fh.name}). "
+              f"Hentikan proses itu dulu (cek: ps aux | grep main.py).", file=sys.stderr)
+        sys.exit(LOCK_HELD_EXIT)   # kode khusus: systemd TIDAK restart berulang (RestartPreventExitStatus)
+    _LOCK_HANDLES.append(fh)   # file harus tetap terbuka selama proses hidup
+
+
 def cmd_futures_check(cfg, args):
     from bot.futures_check import run_futures_check
     run_futures_check(cfg, roundtrip=args.roundtrip)
@@ -205,6 +231,7 @@ def cmd_futures_run(cfg, args):
                     "Ketik 'FUTURES' untuk lanjut: ")
         if ans.strip() != "FUTURES":
             sys.exit("Dibatalkan.")
+    _single_instance_lock("futures")
     bot = FuturesBot(cfg)
     if cfg.futures.get("dashboard", {}).get("enabled", True):
         from bot.dashboard import start_dashboard

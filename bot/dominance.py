@@ -22,6 +22,7 @@ Sinyal pembalikan (USDT.D bergerak berlawanan dengan harga alt):
 from __future__ import annotations
 
 import logging
+import os
 import time
 
 import pandas as pd
@@ -115,16 +116,24 @@ class DominanceFeed:
     def _read_cache(self) -> pd.DataFrame | None:
         if not self.cache.exists():
             return None
-        df = pd.read_csv(self.cache, index_col=0, parse_dates=True)
-        df.index = pd.to_datetime(df.index, utc=True)
-        return df
+        try:
+            df = pd.read_csv(self.cache, index_col=0, parse_dates=True)
+            df.index = pd.to_datetime(df.index, utc=True)
+            return df[["usdt_d", "btc_d"]].dropna()
+        except Exception as e:  # noqa: BLE001  (file rusak/terpotong: abaikan, akan ditulis ulang)
+            log.warning("Cache dominance rusak (%s) -> diabaikan", e)
+            return None
 
     def _update_cache(self, df: pd.DataFrame) -> None:
         old = self._read_cache()
         if old is not None:
             df = pd.concat([old, df])
             df = df[~df.index.duplicated(keep="last")].sort_index()
-        df.to_csv(self.cache)
+        # Tulis atomik (file sementara + replace): bot Spot & Futures bisa menulis bersamaan,
+        # dan proses yang mati di tengah penulisan tidak boleh meninggalkan CSV terpotong.
+        tmp = self.cache.with_name(f"{self.cache.stem}.{os.getpid()}.tmp")
+        df.to_csv(tmp)
+        os.replace(tmp, self.cache)
 
 
 def _trend(s: pd.Series, d) -> pd.Series:

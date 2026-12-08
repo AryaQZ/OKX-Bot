@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import time
+from decimal import Decimal
 import traceback
 
 import ccxt
@@ -53,7 +54,15 @@ class FuturesBot:
     def __init__(self, cfg):
         self.cfg = cfg
         self.fcfg = cfg.futures
+        self._stop_reason = ""          # diisi oleh signal handler -> loop berhenti di titik aman
+        self._err_streak = 0
+        self._last_err_alert = 0.0
+        self._alerted: set[str] = set()
+        self._entry_skip_note = ""
+        self._last_oi_skips: list = []
         self.store = Store("futures", pos_cls=FuturesPosition)
+        # simbol yang SL server-nya belum sama dengan SL bot (disimpan -> tetap dicoba ulang setelah restart)
+        self._stale_bracket: set[str] = set(self.store.get("stale_bracket", []) or [])
         self.md = FuturesMarketData()
         self.broker = OkxFuturesBroker(cfg, require_futures_acct=True)
         self.dom = DominanceFeed(cfg)
@@ -85,9 +94,60 @@ class FuturesBot:
         )
         log.warning("MODE FUTURES LIVE (ISOLATED %sx) - UANG ASLI. Ctrl+C untuk berhenti.",
                     self.fcfg.risk.leverage)
-        while True:
+        self._install_signal_handlers()
+        try:
+            self._loop()
+        finally:
+            why = self._stop_reason or "proses berhenti tidak normal"
+            log.warning("Futures Bot berhenti: %s", why)
+            if self._stop_reason:   # berhenti disengaja -> watchdog tidak mengirim alert "loop macet"
+                try:
+                    hb = self.store.get("heartbeat", {}) or {}
+                    hb["stopped"] = {"ts": time.time(), "why": why}
+                    self.store.set("heartbeat", hb)
+                except Exception:  # noqa: BLE001
+                    pass
+            self.notify.send(f"⛔ Futures Bot BERHENTI ({why}) | posisi terbuka={len(self.positions)} "
+                             f"(SL/TP tetap aktif di server OKX)")
+
+    def _install_signal_handlers(self):
+        """SIGTERM (systemctl stop/restart), SIGHUP (SSH putus) & Ctrl+C -> berhenti di titik aman,
+        bukan di tengah order (mis. setelah fill tapi sebelum posisi disimpan / OCO dipasang)."""
+        import signal
+
+        def _handler(signum, _frame):
+            if self._stop_reason:          # sinyal kedua -> paksa keluar
+                raise KeyboardInterrupt
+            self._stop_reason = f"sinyal {signal.Signals(signum).name}"
+            log.warning("Menerima %s -> bot berhenti setelah langkah yang sedang berjalan selesai",
+                        self._stop_reason)
+
+        for name in ("SIGTERM", "SIGHUP", "SIGINT"):
+            sig = getattr(signal, name, None)
+            if sig is not None:
+                try:
+                    signal.signal(sig, _handler)
+                except (ValueError, OSError):   # bukan main thread / tidak didukung OS
+                    pass
+
+    def _on_loop_error(self, msg: str):
+        """Error beruntun dikirim ke Telegram (maks 1x per 30 menit) agar tidak gagal diam-diam."""
+        self._err_streak += 1
+        try:
+            self._heartbeat(error=msg)
+        except Exception as e:  # noqa: BLE001  (mis. SQLite terkunci) jangan sampai mematikan loop
+            log.error("heartbeat gagal: %s", e)
+        if self._err_streak >= 3 and time.time() - self._last_err_alert > 1800:
+            self._last_err_alert = time.time()
+            self.notify.send(f"⚠ Futures Bot error {self._err_streak}x berturut-turut: {msg[:300]}")
+
+    def _loop(self):
+        while not self._stop_reason:
             try:
-                self._refresh_universe()
+                try:
+                    self._refresh_universe()
+                except Exception as e:  # noqa: BLE001  (gagal refresh universe tidak boleh melewatkan monitor SL)
+                    log.warning("Refresh universe gagal (%s: %s) -> pakai universe lama", type(e).__name__, e)
                 now = pd.Timestamp.now(tz="UTC")
                 bar = now.floor("1h") - pd.Timedelta(hours=1)
                 ready = (now - now.floor("1h")).total_seconds() >= self.cfg.loop.candle_close_delay_s
@@ -98,24 +158,34 @@ class FuturesBot:
                     self.last_bar = bar
                 else:
                     self.monitor()
+                self._err_streak = 0
             except KeyboardInterrupt:
+                self._stop_reason = self._stop_reason or "Ctrl+C"
                 raise
             except (ccxt.NetworkError, DataIncomplete) as e:
                 log.info("Putaran ditunda (%s: %s) -> diulang", type(e).__name__, str(e)[-200:])
                 if isinstance(e, DataIncomplete):
                     log.warning("%s → analisa diulang sebentar lagi", e)
-                self._heartbeat()
-                time.sleep(10)
+                self._on_loop_error(f"{type(e).__name__}: {str(e)[-200:]}")
+                self._sleep(10)
+                continue
             except Exception as e:  # noqa: BLE001
                 log.error("Error loop Futures: %s\n%s", e, traceback.format_exc())
-                self._heartbeat(error=f"{type(e).__name__}: {e}")
-                time.sleep(10)
+                self._on_loop_error(f"{type(e).__name__}: {e}")
+                self._sleep(10)
+                continue
             now = pd.Timestamp.now(tz="UTC")
             due = now.floor("1h") + pd.Timedelta(seconds=self.cfg.loop.candle_close_delay_s)
             if now >= due:
                 due += pd.Timedelta(hours=1)
             to_bar = (due - now).total_seconds()
-            time.sleep(max(1.0, min(float(self.cfg.loop.monitor_seconds), to_bar)))
+            self._sleep(max(1.0, min(float(self.cfg.loop.monitor_seconds), to_bar)))
+
+    def _sleep(self, seconds: float):
+        """Tidur yang bisa dipotong oleh sinyal berhenti (cek tiap 1 detik)."""
+        end = time.time() + seconds
+        while not self._stop_reason and time.time() < end:
+            time.sleep(min(1.0, max(0.0, end - time.time())))
 
     def _print_banner(self, cash: float):
         d = self.fcfg.get("dashboard", {})
@@ -206,62 +276,161 @@ class FuturesBot:
         hb["capital_cap"] = self.cap or None
         if error:
             hb["last_error"] = {"ts": time.time(), "msg": error[:300]}
+        hb["err_streak"] = self._err_streak
         hb["net"] = Connection.snapshot()
         self.store.set("heartbeat", hb)
 
     # ------------------------------------------------------------------
-    def _ensure_bracket(self, p: FuturesPosition) -> None:
-        """Pasang ulang bracket 2-OCO di server OKX untuk posisi aktif."""
-        self.broker.cancel_algo_orders(p.symbol, p.sl_algo_id, p.tp1_algo_id)
+    def _ensure_bracket(self, p: FuturesPosition) -> bool:
+        """Pasang ulang bracket 2-OCO di server OKX untuk posisi aktif.
+        Bracket BARU dipasang dulu; OCO lama baru dibatalkan setelah yang baru terkonfirmasi.
+        Jika pemasangan gagal, OCO lama (SL lama yang masih valid) dibiarkan tetap melindungi posisi."""
+        old_ids = [i for i in (p.sl_algo_id, p.tp1_algo_id) if i]
         main_id, tp1_id = self.broker.place_exit_bracket(
             p.symbol, p.side, p.contracts, p.stop,
             p.tp1, p.tp2, float(self.fcfg.risk.tp1_fraction), tp1_done=p.tp1_done,
         )
+        if not main_id:
+            log.error("%s: pasang bracket OCO gagal -> OCO lama %s dipertahankan", p.symbol, old_ids or "-")
+            self._alert_once(f"bracket:{p.symbol}",
+                             f"⚠ {p.symbol}: SL/TP di server OKX gagal dipasang ulang. Bot memakai backup monitor "
+                             f"60 dtk (SL {p.stop:.6g}). Cek posisi di aplikasi OKX.")
+            self._set_stale(p.symbol, True)
+            self.store.save_position(p)
+            return False
+        if old_ids and not self.broker.cancel_algo_orders(p.symbol, *old_ids):
+            # OCO lama masih hidup di OKX: catat id-nya & batalkan ulang tiap siklus monitor.
+            # (Jika dibiarkan, 2 OCO TP1 bisa menutup seluruh posisi di TP1.)
+            todo = self.store.get("algo_to_cancel", {}) or {}
+            todo[p.symbol] = sorted(set(todo.get(p.symbol, [])) | set(old_ids))
+            self.store.set("algo_to_cancel", todo)
+            log.error("%s: OCO lama %s gagal dibatalkan -> dicoba ulang otomatis", p.symbol, old_ids)
+            self._alert_once(f"cancel:{p.symbol}", f"⚠ {p.symbol}: OCO lama {old_ids} gagal dibatalkan di OKX, "
+                                                   f"bot mencoba ulang otomatis tiap 60 dtk.")
         p.sl_algo_id, p.tp1_algo_id = main_id, tp1_id
         self.store.save_position(p)
+        self._alerted.discard(f"bracket:{p.symbol}")
+        self._set_stale(p.symbol, False)
+        return True
 
-    def _move_sl_on_exchange(self, p: FuturesPosition, current_px: float | None = None) -> None:
-        """Geser SL pada order OCO secara atomik (amend-algos). Jika harga sudah lewat SL -> close segera."""
-        if current_px is not None:
-            breached = (p.side == "long" and current_px <= p.stop) or (p.side == "short" and current_px >= p.stop)
-            if breached:
-                log.warning("%s: harga %.6g sudah melewati SL baru %.6g -> tutup segera", p.symbol, current_px, p.stop)
-                self._close(p, current_px, "trail_stop" if p.tp1_done else "stop_loss")
-                return
+    def _set_stale(self, sym: str, on: bool) -> None:
+        before = sym in self._stale_bracket
+        (self._stale_bracket.add if on else self._stale_bracket.discard)(sym)
+        if before != on:
+            self.store.set("stale_bracket", sorted(self._stale_bracket))
+
+    def _retry_pending_cancels(self) -> None:
+        todo = self.store.get("algo_to_cancel", {}) or {}
+        if not todo:
+            return
+        for sym, ids in list(todo.items()):
+            try:
+                ok = self.broker.cancel_algo_orders(sym, *ids)
+            except Exception as e:  # noqa: BLE001
+                log.info("%s: batal ulang OCO lama gagal: %s", sym, e)
+                ok = False
+            if ok:
+                todo.pop(sym, None)
+                self._alerted.discard(f"cancel:{sym}")
+                log.info("%s: OCO lama %s berhasil dibatalkan", sym, ids)
+        self.store.set("algo_to_cancel", todo)
+
+    def _alert_once(self, key: str, text: str):
+        """Kirim peringatan Telegram sekali per masalah (bukan tiap 60 detik)."""
+        if not hasattr(self, "_alerted"):
+            self._alerted = set()
+        if key not in self._alerted:
+            self._alerted.add(key)
+            self.notify.send(text)
+
+    def _mark_price(self, p: FuturesPosition) -> float | None:
+        try:
+            ep = self.broker.exchange_positions().get((p.symbol, p.side))
+            return float(ep["mark_px"]) if ep and ep.get("mark_px") else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _close_if_breached(self, p: FuturesPosition, current_px: float | None, mark_px: float | None) -> bool:
+        """Jika harga (terburuk dari mark & last) sudah melewati SL bot -> close segera. Return True jika ditutup."""
+        mark = mark_px if mark_px is not None else self._mark_price(p)
+        pxs = [x for x in (current_px, mark) if x]
+        if not pxs:
+            return False
+        worst = min(pxs) if p.side == "long" else max(pxs)
+        if (p.side == "long" and worst <= p.stop) or (p.side == "short" and worst >= p.stop):
+            log.warning("%s: harga %.6g sudah melewati SL baru %.6g -> tutup segera", p.symbol, worst, p.stop)
+            self._close(p, worst, "trail_stop" if p.tp1_done else "stop_loss")
+            return True
+        return False
+
+    def _move_sl_on_exchange(self, p: FuturesPosition, current_px: float | None = None,
+                             mark_px: float | None = None) -> None:
+        """Geser SL pada order OCO secara atomik (amend-algos). Jika harga sudah lewat SL -> close segera.
+        SL di server dipicu oleh harga MARK, jadi pengecekan tembus memakai harga terburuk dari mark & last."""
+        if self._close_if_breached(p, current_px, mark_px):
+            return
         ok_main = self.broker.amend_algo_sl(p.symbol, p.sl_algo_id, p.stop) if p.sl_algo_id else False
         ok_tp1 = True
         if p.tp1_algo_id and not p.tp1_done:
             ok_tp1 = self.broker.amend_algo_sl(p.symbol, p.tp1_algo_id, p.stop)
-        if not ok_main or not ok_tp1:
-            # Fallback: pasang ulang bracket jika amend ditolak / algo sudah tidak ada
-            self._ensure_bracket(p)
-        else:
+        if ok_main and ok_tp1:
+            self._set_stale(p.symbol, False)
             self.store.save_position(p)
+            return
+        # Amend ditolak: mungkin harga mark baru saja menembus SL baru -> cek lagi sebelum pasang ulang
+        mark = self._mark_price(p)
+        if mark and ((p.side == "long" and mark <= p.stop) or (p.side == "short" and mark >= p.stop)):
+            log.warning("%s: amend SL ditolak & mark %.6g sudah lewat SL %.6g -> tutup segera", p.symbol, mark, p.stop)
+            self._close(p, mark, "trail_stop" if p.tp1_done else "stop_loss")
+            return
+        # Fallback: pasang bracket baru (OCO lama tetap aktif sampai yang baru terpasang)
+        self._ensure_bracket(p)
 
     def _verify_and_heal_algos(self, force: bool = False) -> None:
         """Self-healing: pastikan setiap posisi terbuka punya order OCO aktif di server OKX."""
+        self._retry_pending_cancels()
+        for sym in list(self._stale_bracket):
+            if sym not in self.positions:
+                self._set_stale(sym, False)
         if not self.positions:
             return
         if not force and (time.time() - self.last_algo_check_ts < ALGO_VERIFY_EVERY_S):
             # Cepat: tetap perbaiki jika ada posisi yang sl_algo_id-nya kosong
             missing = [p for p in self.positions.values() if not p.sl_algo_id]
             for p in missing:
-                self._ensure_bracket(p)
+                self._safe_ensure_bracket(p)
             return
         self.last_algo_check_ts = time.time()
         try:
             active_ids = self.broker.pending_algo_ids()
-        except Exception as e:  # noqa: BLE001
-            log.info("cek pending algo dilewati: %s", e)
+        except Exception as e:  # noqa: BLE001  daftar tidak lengkap -> JANGAN anggap OCO hilang
+            log.info("cek pending algo dilewati (dicoba lagi nanti): %s", e)
+            self.last_algo_check_ts = time.time() - ALGO_VERIFY_EVERY_S + 60
             return
         for p in list(self.positions.values()):
+            if p.symbol in self._stale_bracket:
+                # SL server masih SL lama (pasang ulang sebelumnya gagal) -> coba lagi
+                self._safe_ensure_bracket(p)
+                continue
             main_ok = bool(p.sl_algo_id) and (p.sl_algo_id in active_ids)
             tp1_needed = (not p.tp1_done) and bool(p.tp1_algo_id)
             tp1_ok = (not tp1_needed) or (p.tp1_algo_id in active_ids)
             if not main_ok or not tp1_ok:
                 log.warning("%s: algo OCO tidak ditemukan di OKX (main=%s, tp1=%s) -> pasang ulang otomatis",
                             p.symbol, main_ok, tp1_ok)
-                self._ensure_bracket(p)
+                # id yang sudah tidak aktif jangan dibatalkan lagi / jangan dianggap "OCO lama"
+                if not main_ok:
+                    p.sl_algo_id = ""
+                if not tp1_ok:
+                    p.tp1_algo_id = ""
+                self._safe_ensure_bracket(p)
+
+    def _safe_ensure_bracket(self, p: FuturesPosition) -> None:
+        """Error saat pasang OCO untuk 1 posisi tidak boleh menghentikan backup monitor / posisi lain."""
+        try:
+            self._ensure_bracket(p)
+        except Exception as e:  # noqa: BLE001
+            log.error("%s: pasang ulang OCO error: %s", p.symbol, e)
 
     # ------------------------------------------------------------------
     def monitor(self):
@@ -274,10 +443,15 @@ class FuturesBot:
             prices, price_ok = {}, False
 
         # 1) Deteksi jika order server OKX (OCO SL/TP2 atau OCO TP1 parsial) sudah tereksekusi
-        self._sync_exchange(prices)
-
         # 2) Self-healing algo order di server OKX
-        self._verify_and_heal_algos(force=False)
+        # Error di langkah 1/2 TIDAK boleh membuat backup monitor (langkah 3) ikut terlewat.
+        for step in (lambda: self._sync_exchange(prices), lambda: self._verify_and_heal_algos(force=False)):
+            try:
+                step()
+            except ccxt.NetworkError as e:
+                log.info("monitor: langkah sinkron dilewati (jaringan): %s", e)
+            except Exception as e:  # noqa: BLE001
+                log.error("monitor: langkah sinkron error: %s\n%s", e, traceback.format_exc())
 
         # 3) Backup monitor 60 dtk (aktif jika algo order server gagal terpasang)
         for sym, p in list(self.positions.items()):
@@ -288,7 +462,8 @@ class FuturesBot:
                 if sym not in self.positions:
                     break
                 if act[0] == "close_all":
-                    if not p.sl_algo_id:
+                    # aktif jika tidak ada OCO di server, atau OCO server masih memakai SL lama
+                    if not p.sl_algo_id or sym in self._stale_bracket:
                         self._close(p, px, act[2])
                 else:
                     if not p.tp1_algo_id:
@@ -302,8 +477,10 @@ class FuturesBot:
 
     def _sync_exchange(self, prices: dict[str, float]) -> None:
         """Samakan posisi lokal dengan posisi nyata OKX: close penuh di server (SL/TP2/manual),
-        TP1 parsial di server, atau sisa kontrak yang berkurang setelah TP1."""
-        if not self.positions:
+        TP1 parsial di server, sisa kontrak yang berkurang setelah TP1, dan posisi "yatim"
+        (order OPEN terisi di OKX tapi responsnya hilang karena gangguan jaringan)."""
+        pend = self.store.get("pending_opens", {}) or {}
+        if not self.positions and not pend:
             return
         try:
             live_pos = self.broker.exchange_positions()
@@ -316,6 +493,20 @@ class FuturesBot:
                 live_pos = self.broker.exchange_positions()
         except ccxt.NetworkError:
             return
+
+        # ---- posisi yatim dari OPEN yang hasilnya tidak diketahui -> diadopsi & dilindungi OCO ----
+        if pend:
+            for sym, info in list(pend.items()):
+                ep = live_pos.get((sym, info["side"]))
+                if sym in self.positions:
+                    pend.pop(sym, None)
+                elif ep and ep["contracts"] > 1e-12:
+                    self._adopt_orphan(sym, info, ep)
+                    pend.pop(sym, None)
+                elif time.time() - float(info.get("ts", 0)) > 600:
+                    pend.pop(sym, None)      # 10 menit tanpa posisi di OKX -> order memang tidak terisi
+            self.store.set("pending_opens", pend)
+
         for sym, p in list(self.positions.items()):
             ep = live_pos.get((sym, p.side))
             if not ep or ep["contracts"] <= 1e-12:
@@ -323,24 +514,33 @@ class FuturesBot:
             elif not p.tp1_done and ep["contracts"] < p.contracts * 0.85:
                 # OCO #1 (TP1 50%) terisi di server OKX -> geser SL OCO #2 ke breakeven secara atomik!
                 fill_px, fee_cost = self.broker.last_close_fill(sym, p.side, p.entry_time)
-                px = fill_px or p.tp1
                 closed_ct = max(0.0, p.contracts - ep["contracts"])
-                q_closed = closed_ct * p.ct_val
-                gross = (px - p.entry_price) * q_closed if p.side == "long" else (p.entry_price - px) * q_closed
-                p.realized_pnl += (gross - fee_cost)
-                p.fees_paid += fee_cost
+                if fill_px:
+                    q_closed = closed_ct * p.ct_val
+                    gross = ((fill_px - p.entry_price) * q_closed if p.side == "long"
+                             else (p.entry_price - fill_px) * q_closed)
+                    p.realized_pnl += (gross - fee_cost)
+                    p.fees_paid += fee_cost
+                else:
+                    # Tidak ada fill close yang cocok (ADL / likuidasi parsial / ditutup di luar bot):
+                    # JANGAN bukukan profit palsu di harga TP1. PnL final diambil dari positions-history OKX.
+                    log.warning("%s: kontrak berkurang %.6g -> %.6g tanpa fill close yang cocok "
+                                "(bukan TP1?) -> PnL parsial tidak ditebak", sym, p.contracts, ep["contracts"])
                 p.contracts = ep["contracts"]
                 if ep["margin"] > 0:
                     p.margin = ep["margin"]
-                self.broker.cancel_algo_orders(sym, p.tp1_algo_id)
-                p.tp1_algo_id = ""
                 after_futures_tp1(p, self.fcfg)
-                self._move_sl_on_exchange(p, current_px=ep.get("mark_px") or prices.get(sym))
-                console.event(
-                    "TP1", sym,
-                    f"server OKX tutup parsial {p.side.upper()} @ {console.px(px)} · "
-                    f"SL OCO digeser ke {console.px(p.stop)} (breakeven)",
-                )
+                if not self._close_if_breached(p, prices.get(sym), ep.get("mark_px") or None):
+                    # Pasang 1 OCO baru seukuran SISA kontrak (bukan amend): pengurangan kontrak belum tentu
+                    # dari OCO TP1, jadi ukuran OCO lama bisa tidak sama dengan sisa posisi. OCO baru dipasang
+                    # dulu; OCO lama (termasuk TP1 jika ternyata masih hidup) dibatalkan setelahnya.
+                    self._safe_ensure_bracket(p)
+                if sym in self.positions:
+                    console.event(
+                        "TP1", sym,
+                        f"server OKX tutup parsial {p.side.upper()} @ {console.px(fill_px or p.tp1)} · "
+                        f"SL OCO digeser ke {console.px(p.stop)} (breakeven)",
+                    )
             elif p.tp1_done and ep["contracts"] < p.contracts * (1.0 - 1e-6):
                 # Sisa posisi berkurang di luar bot (mis. ditutup sebagian manual) -> ukuran OCO disesuaikan
                 log.warning("%s: kontrak di OKX %.6g < catatan bot %.6g -> OCO dipasang ulang sesuai sisa",
@@ -348,18 +548,59 @@ class FuturesBot:
                 p.contracts = ep["contracts"]
                 if ep["margin"] > 0:
                     p.margin = ep["margin"]
-                self._ensure_bracket(p)
+                self._safe_ensure_bracket(p)
+
+    def _new_position(self, sym: str, side: str, contracts: float, ct_val: float, avg: float, lev: float,
+                      r: float, fee_cost: float, score: int, regime: str, trigger: str,
+                      margin: float | None = None) -> FuturesPosition:
+        rk = self.fcfg.risk
+        notional = contracts * ct_val * avg
+        margin = margin if margin and margin > 0 else notional / lev
+        stop = avg - r if side == "long" else avg + r
+        tp1 = avg + float(rk.tp1_r) * r if side == "long" else avg - float(rk.tp1_r) * r
+        tp2 = ((avg + float(rk.tp2_r) * r if side == "long" else avg - float(rk.tp2_r) * r)
+               if rk.get("tp2_r") else None)
+        return FuturesPosition(
+            symbol=sym, side=side, entry_time=str(pd.Timestamp.now(tz="UTC")),
+            entry_price=avg, contracts=contracts, initial_contracts=contracts,
+            ct_val=ct_val, leverage=lev, margin=margin, initial_margin=margin,
+            notional=notional, stop=stop, r=r, tp1=tp1, tp2=tp2,
+            extreme_close=avg, realized_pnl=-fee_cost, fees_paid=fee_cost,
+            entry_score=score, regime=regime, trigger=trigger,
+        )
+
+    def _adopt_orphan(self, sym: str, info: dict, ep: dict) -> None:
+        """Posisi terisi di OKX tapi bot tidak menerima konfirmasi order -> ambil alih & pasang OCO."""
+        _, ct_val, _ = self.broker.market_info(sym)
+        avg = float(ep.get("avg_px") or 0.0) or float(info.get("price") or 0.0)
+        p = self._new_position(sym, info["side"], float(ep["contracts"]), ct_val, avg,
+                               float(ep.get("leverage") or info.get("lev") or self.fcfg.risk.leverage),
+                               float(info["r"]), 0.0, int(info.get("score", 0)), str(info.get("regime", "")),
+                               str(info.get("trigger", "")), margin=float(ep.get("margin") or 0.0))
+        self.positions[sym] = p
+        self.store.save_position(p)
+        log.error("%s: posisi %s ditemukan di OKX tanpa konfirmasi order -> DIADOPSI bot (%.6g kontrak @ %.6g)",
+                  sym, p.side.upper(), p.contracts, avg)
+        self._safe_ensure_bracket(p)
+        self.notify.send(f"⚠ {sym}: OPEN {p.side.upper()} terisi saat koneksi bermasalah -> diambil alih bot\n"
+                         f"harga {avg:.6g} | SL {p.stop:.6g} | TP1 {p.tp1:.6g} "
+                         f"{'(OCO server ✓)' if p.sl_algo_id else '(OCO GAGAL, backup monitor aktif)'}")
 
     def _process_commands(self):
-        for action, payload in self.store.pop_commands():
+        # Perintah dashboard yang lebih tua dari 10 menit (mis. diklik saat bot mati) dibuang.
+        for action, payload in self.store.pop_commands(max_age_s=600):
             sym = payload.get("symbol")
-            if action == "close" and sym in self.positions:
-                px = self.md.last_prices([sym]).get(sym) or self.positions[sym].entry_price
-                log.warning("Perintah dashboard: CLOSE %s", sym)
-                self._close(self.positions[sym], px, "manual_close")
-            elif action == "scan_now":
-                log.warning("Perintah dashboard: SCAN FUTURES SEKARANG")
-                self.analyze()
+            try:
+                if action == "close" and sym in self.positions:
+                    px = self.md.last_prices([sym]).get(sym) or self.positions[sym].entry_price
+                    log.warning("Perintah dashboard: CLOSE %s", sym)
+                    self._close(self.positions[sym], px, "manual_close")
+                elif action == "scan_now":
+                    log.warning("Perintah dashboard: SCAN FUTURES SEKARANG")
+                    self.analyze()
+            except Exception as e:  # noqa: BLE001
+                log.error("Perintah dashboard %s %s gagal: %s", action, sym or "", e)
+                self.notify.send(f"⚠ Perintah dashboard {action.upper()} {sym or ''} gagal: {str(e)[:200]}")
 
     # ------------------------------------------------------------------
     def analyze(self):
@@ -374,7 +615,9 @@ class FuturesBot:
                 log.warning("Data dominance belum cukup (%d bar) -> skip entry", len(dom))
 
         bar = self.last_bar_for_print
-        btc = self.md.ohlcv("BTC/USDT:USDT", cfg.timeframe, max(300, cfg.candles))
+        # 600 candle: EMA200 butuh histori panjang agar nilainya sama dengan backtest (bobot seed < 0.3%)
+        n_candles = max(600, int(cfg.candles))
+        btc = self.md.ohlcv("BTC/USDT:USDT", cfg.timeframe, n_candles)
         if not len(btc) or btc.index[-1] < bar:
             raise DataIncomplete(f"candle BTC SWAP {bar:%H:%M} UTC belum tersedia dari OKX")
 
@@ -382,7 +625,7 @@ class FuturesBot:
         rows, failed = {}, []
         for sym in symbols:
             try:
-                df = self.md.ohlcv(sym, cfg.timeframe, max(300, cfg.candles))
+                df = self.md.ohlcv(sym, cfg.timeframe, n_candles)
                 if len(df) < 210:
                     continue
                 if df.index[-1] < bar:
@@ -458,8 +701,15 @@ class FuturesBot:
 
         # ---- entry baru ----
         self._entry_skip_note, self._last_oi_skips = "", []   # jangan bawa catatan jam sebelumnya
+        dom_stale_h = ((bar - domf.index[-1]).total_seconds() / 3600.0) if domf is not None else None
         if cfg.dominance.enabled and domf is None:
             log.warning("Data dominance tidak tersedia -> entry Futures dilewati")
+            self._entry_skip_note = "data dominance (USDT.D/BTC.D) tidak tersedia"
+        elif cfg.dominance.enabled and dom_stale_h is not None and dom_stale_h > 2:
+            # TradingView gagal & cache lama dipakai: regime basi -> jangan buka posisi berdasarkan itu
+            log.warning("Data dominance basi (%.0f jam, terakhir %s) -> entry Futures dilewati",
+                        dom_stale_h, domf.index[-1])
+            self._entry_skip_note = f"data dominance basi {dom_stale_h:.0f} jam (TradingView bermasalah)"
         else:
             self._entries(rows)
 
@@ -622,6 +872,9 @@ class FuturesBot:
         rk = self.fcfg.risk
         if STOP_FUTURES_FILE.exists():
             log.warning("Entry Futures di-PAUSE (file STOP_FUTURES / tombol dashboard)")
+            self._entry_skip_note = "bot di-PAUSE (file STOP_FUTURES / tombol dashboard)"
+            return
+        if self._stop_reason:
             return
         self._entry_skip_note = ""
         max_delay = float(self.fcfg.strategy.get("max_entry_delay_min", 10) or 0)
@@ -637,13 +890,16 @@ class FuturesBot:
             return
         prices = {s: float(r["close"]) for s, r in rows.items()}
         eq = self.equity(prices)
-        today = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d")
+        # Hari trading = tanggal WIB (UTC+7), sama dengan statistik "Hari ini" di Telegram
+        today = (pd.Timestamp.now(tz="UTC") + pd.Timedelta(hours=7)).strftime("%Y-%m-%d")
         if self.store.get("day") != today:
             self.store.set("day", today)
             self.store.set("day_start_equity", eq)
         start = self.store.get("day_start_equity") or eq
         if start > 0 and eq < start * (1.0 - float(rk.daily_loss_limit_pct) / 100.0):
             log.warning("Daily loss limit Futures tercapai (%.2f -> %.2f) -> stop entry hari ini", start, eq)
+            self._entry_skip_note = (f"batas rugi harian {float(rk.daily_loss_limit_pct):g}% tercapai "
+                                     f"({start:.2f} -> {eq:.2f} USDT), entry lanjut besok 00:00 WIB")
             return
 
         cooldown = self.store.get("cooldown", {})
@@ -662,10 +918,27 @@ class FuturesBot:
                 cands.append((int(r["short_score"]), float(r["vol_ratio"]), "short", sym, r))
         cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
 
-        self._last_oi_skips = []
+        # Posisi yang sudah ada di OKX (manual / bot lain / sisa lama) -> simbol itu tidak disentuh.
+        # Di net_mode, order baru di simbol yang sama akan mengurangi/membalik posisi tersebut.
+        try:
+            live_any = {s for (s, _side) in self.broker.exchange_positions(any_margin=True)}
+        except Exception as e:  # noqa: BLE001
+            log.warning("Cek posisi OKX sebelum entry gagal (%s) -> entry ditunda", e)
+            self._entry_skip_note = "cek posisi OKX gagal (koneksi), entry ditunda"
+            return
+
         for score, _, side, sym, row in cands:
-            if len(self.positions) >= int(rk.max_open_positions):
+            if self._stop_reason:
                 break
+            # OPEN yang hasilnya belum diketahui (pending_opens) ikut dihitung agar tidak melebihi batas
+            n_pend = sum(1 for s in (self.store.get("pending_opens", {}) or {}) if s not in self.positions)
+            if len(self.positions) + n_pend >= int(rk.max_open_positions):
+                break
+            if sym in live_any:
+                log.warning("%s: sinyal %s dilewati -> sudah ada posisi di OKX yang bukan milik bot",
+                            sym, side.upper())
+                console.event("SKIP", sym, f"{side.upper()} dilewati: ada posisi lain di simbol ini")
+                continue
             if bool(self.fcfg.strategy.get("oi_filter_enabled", False)):
                 oi_min = float(self.fcfg.strategy.get("oi_min_change_24h_pct", -3.0))
                 oi_chg = self.md.oi_change_24h(sym)
@@ -681,56 +954,65 @@ class FuturesBot:
             if not plan:
                 log.info("%s: sinyal %s tapi margin tidak layak (cash=%.2f)", sym, side.upper(), cash)
                 continue
+
+            # Catat order yang akan dikirim: jika respons hilang (jaringan putus setelah order terkirim),
+            # _sync_exchange akan menemukan posisinya di OKX lalu mengadopsi + memasang OCO.
+            pend = self.store.get("pending_opens", {}) or {}
+            pend[sym] = {"side": side, "ts": time.time(), "r": plan["r"], "price": price, "score": score,
+                         "regime": str(row["regime"]), "trigger": str(row["trigger"]), "lev": plan["leverage"]}
+            self.store.set("pending_opens", pend)
             try:
                 filled_ct, ct_val, avg, fee_cost, lev = self.broker.open_position(
                     sym, side, plan["notional"], price, plan["leverage"]
                 )
+            except ccxt.NetworkError as e:
+                log.error("%s: OPEN %s hasilnya tidak diketahui (jaringan): %s -> dicek ulang di monitor",
+                          sym, side.upper(), e)
+                console.event("GAGAL", sym, f"OPEN {side.upper()} belum terkonfirmasi (jaringan) -> dicek ulang")
+                continue
             except Exception as e:  # noqa: BLE001
                 log.error("%s: OPEN %s gagal: %s", sym, side.upper(), e)
                 console.event("GAGAL", sym, f"OPEN {side.upper()} gagal: {e}")
+                # order pasti tidak terkirim / ditolak. OrderNotFound adalah turunan InvalidOrder di ccxt,
+                # tapi artinya "status belum terbaca" -> pending dipertahankan untuk adopsi.
+                if (isinstance(e, (ValueError, ccxt.InvalidOrder, ccxt.InsufficientFunds))
+                        and not isinstance(e, ccxt.OrderNotFound)):
+                    self._clear_pending(sym)
                 continue
 
             if filled_ct <= 0:
+                self._clear_pending(sym)
                 continue
 
             # SIMPAN POSISI DULU ke DB segera setelah fill (anti orphan jika algo order error!)
-            notional = filled_ct * ct_val * avg
-            margin = notional / lev
-            r = plan["r"]
-            stop = avg - r if side == "long" else avg + r
-            tp1 = avg + float(rk.tp1_r) * r if side == "long" else avg - float(rk.tp1_r) * r
-            tp2 = (avg + float(rk.tp2_r) * r if side == "long" else avg - float(rk.tp2_r) * r) if rk.get("tp2_r") else None
-            p = FuturesPosition(
-                symbol=sym, side=side, entry_time=str(pd.Timestamp.now(tz="UTC")),
-                entry_price=avg, contracts=filled_ct, initial_contracts=filled_ct,
-                ct_val=ct_val, leverage=lev, margin=margin, initial_margin=margin,
-                notional=notional, stop=stop, r=r, tp1=tp1, tp2=tp2,
-                extreme_close=avg, realized_pnl=-fee_cost, fees_paid=fee_cost,
-                entry_score=score, regime=str(row["regime"]), trigger=str(row["trigger"]),
-            )
+            p = self._new_position(sym, side, filled_ct, ct_val, avg, lev, plan["r"], fee_cost,
+                                   score, str(row["regime"]), str(row["trigger"]))
             self.positions[sym] = p
             self.store.save_position(p)
+            self._clear_pending(sym)
 
             # Pasang 2-OCO (SL+TP1 50% & SL+TP2 50%) di server OKX
             try:
-                main_id, tp1_id = self.broker.place_exit_bracket(
-                    sym, side, filled_ct, stop, tp1, tp2, float(rk.tp1_fraction), tp1_done=False
-                )
-                p.sl_algo_id, p.tp1_algo_id = main_id, tp1_id
-                self.store.save_position(p)
+                self._ensure_bracket(p)
             except Exception as e:  # noqa: BLE001
                 log.error("%s: pasang 2-OCO gagal (akan dicoba ulang otomatis di monitor): %s", sym, e)
 
             console.event(
                 "BUY" if side == "long" else "SELL", sym,
-                f"OPEN {side.upper()} {lev:.0f}x @ {console.px(avg)} · margin {margin:.2f} USDT "
-                f"(notional {notional:.2f}) · SL {console.px(stop)} · TP1 {console.px(tp1)} · "
-                f"TP2 {console.px(tp2)} {'[2-OCO OKX ✓]' if p.sl_algo_id else '[backup monitor]'}",
+                f"OPEN {side.upper()} {lev:.0f}x @ {console.px(avg)} · margin {p.margin:.2f} USDT "
+                f"(notional {p.notional:.2f}) · SL {console.px(p.stop)} · TP1 {console.px(p.tp1)} · "
+                f"TP2 {console.px(p.tp2)} {'[2-OCO OKX ✓]' if p.sl_algo_id else '[backup monitor]'}",
             )
             self.notify.send(
-                f"FUTURES {side.upper()} {sym} ({lev:.0f}x)\nharga {avg:.6g} | margin {margin:.2f} USDT\n"
-                f"SL {stop:.6g} | TP1 {tp1:.6g} | TP2 {(tp2 or 0):.6g}"
+                f"FUTURES {side.upper()} {sym} ({lev:.0f}x)\nharga {avg:.6g} | margin {p.margin:.2f} USDT\n"
+                f"SL {p.stop:.6g} | TP1 {p.tp1:.6g} | TP2 {(p.tp2 or 0):.6g}"
+                + ("" if p.sl_algo_id else "\n⚠ OCO server GAGAL dipasang, backup monitor aktif")
             )
+
+    def _clear_pending(self, sym: str) -> None:
+        pend = self.store.get("pending_opens", {}) or {}
+        if pend.pop(sym, None) is not None:
+            self.store.set("pending_opens", pend)
 
     def _close(self, p: FuturesPosition, price: float, reason: str, fraction: float | None = None):
         ct_to_close = p.contracts * fraction if fraction else p.contracts
@@ -744,21 +1026,26 @@ class FuturesBot:
             closed_ct, avg, fee_cost = self.broker.close_position(p.symbol, p.side, ct_to_close, price)
         except Exception as e:  # noqa: BLE001
             log.error("%s: CLOSE %s gagal -> pasang ulang proteksi OCO: %s", p.symbol, p.side.upper(), e)
-            self._ensure_bracket(p)
+            self._safe_ensure_bracket(p)
             return
 
         if closed_ct <= 0:
             if fraction is not None:
                 after_futures_tp1(p, self.fcfg)
-                self._ensure_bracket(p)
+                self._safe_ensure_bracket(p)
                 log.warning("%s: TP1 parsial di bawah min kontrak -> SL OCO dipindah ke breakeven", p.symbol)
             else:
                 # Cek apakah posisi ternyata sudah nol di OKX
-                live = self.broker.exchange_positions()
+                try:
+                    live = self.broker.exchange_positions()
+                except Exception as e:  # noqa: BLE001
+                    log.warning("%s: cek posisi gagal (%s) -> proteksi OCO dipasang ulang", p.symbol, e)
+                    self._safe_ensure_bracket(p)
+                    return
                 if (p.symbol, p.side) not in live:
                     self._record_external_close(p, fallback_px=price)
                 else:
-                    self._ensure_bracket(p)
+                    self._safe_ensure_bracket(p)
             return
 
         q_closed = closed_ct * p.ct_val
@@ -766,13 +1053,14 @@ class FuturesBot:
         net = gross - fee_cost
         ratio_closed = min(1.0, closed_ct / p.contracts) if p.contracts > 0 else 1.0
         p.margin *= (1.0 - ratio_closed)
-        p.contracts = max(0.0, p.contracts - closed_ct)
+        # Decimal: 0.03-0.01 di float = 0.0199999.. lalu terpotong 1 lot saat dipasang OCO
+        p.contracts = max(0.0, float(Decimal(repr(p.contracts)) - Decimal(repr(closed_ct))))
         p.realized_pnl += net
         p.fees_paid += fee_cost
 
         if fraction is not None and p.contracts > 1e-12:
             after_futures_tp1(p, self.fcfg)
-            self._ensure_bracket(p)
+            self._safe_ensure_bracket(p)
             console.event(
                 "TP1", p.symbol,
                 f"tutup {fraction * 100:.0f}% {p.side.upper()} @ {console.px(avg)} · "
@@ -780,22 +1068,45 @@ class FuturesBot:
             )
             return
 
+        if fraction is None:
+            # Market close bisa terisi sebagian (proteksi price-band OKX / timeout). Posisi baru dianggap
+            # selesai jika OKX benar-benar menunjukkan 0 kontrak; sisanya tetap dilindungi OCO.
+            try:
+                ep = self.broker.exchange_positions().get((p.symbol, p.side))
+                remaining = ep["contracts"] if ep else 0.0
+            except Exception as e:  # noqa: BLE001  tidak bisa dicek -> pakai sisa hitungan lokal (fail-safe)
+                log.warning("%s: cek posisi setelah CLOSE gagal (%s) -> pakai sisa lokal %.6g",
+                            p.symbol, e, p.contracts)
+                ep, remaining = None, p.contracts
+            if remaining > 1e-12:
+                p.contracts = remaining
+                if ep and ep["margin"] > 0:
+                    p.margin = ep["margin"]
+                log.error("%s: CLOSE hanya terisi sebagian, sisa %.6g kontrak -> OCO dipasang lagi, "
+                          "close dicoba ulang", p.symbol, p.contracts)
+                self._safe_ensure_bracket(p)
+                self.notify.send(f"⚠ {p.symbol}: CLOSE {reason} baru terisi sebagian, sisa {p.contracts:g} "
+                                 f"kontrak tetap dilindungi SL {p.stop:.6g}")
+                return
+
         self._finalize_trade(p, avg, reason)
 
     def _record_external_close(self, p: FuturesPosition, fallback_px: float | None = None):
         """Catat posisi yang sudah ditutup di OKX (server OCO SL/TP2 atau manual) memakai data akurat OKX."""
         self.broker.cancel_algo_orders(p.symbol, p.sl_algo_id, p.tp1_algo_id)
+        # Harga exit = fill close TERAKHIR (bukan closeAvgPx positions-history, yang merata-ratakan
+        # TP1 + exit akhir sehingga TP2 terbaca sebagai trail_stop).
+        last_px, last_fee = self.broker.last_close_fill(p.symbol, p.side, p.entry_time)
         hist = self.broker.last_closed_position_summary(p.symbol, p.side, p.entry_time)
         if hist and hist["close_px"] > 0:
-            fill_px = hist["close_px"]
+            fill_px = last_px or hist["close_px"]
             p.realized_pnl = hist["realized_pnl"]
             p.fees_paid = max(p.fees_paid, hist["fee"] + hist["funding"])
         else:
-            fill_px, fee_cost = self.broker.last_close_fill(p.symbol, p.side, p.entry_time)
-            fill_px = fill_px or fallback_px or p.stop
+            fill_px = last_px or fallback_px or p.stop
             gross = (fill_px - p.entry_price) * p.qty if p.side == "long" else (p.entry_price - fill_px) * p.qty
-            p.realized_pnl += (gross - fee_cost)
-            p.fees_paid += fee_cost
+            p.realized_pnl += (gross - last_fee)
+            p.fees_paid += last_fee
 
         p.contracts = 0.0
         p.margin = 0.0
@@ -829,6 +1140,9 @@ class FuturesBot:
         self.store.set("cooldown", cd)
         self.store.delete_position(p.symbol)
         self.positions.pop(p.symbol, None)
+        # status alert/bracket milik posisi ini direset -> masalah pada posisi berikutnya tetap dilaporkan
+        self._alerted.discard(f"bracket:{p.symbol}")
+        self._set_stale(p.symbol, False)
         why = EXIT_TXT.get(reason, reason)
         console.event(
             "SELL", p.symbol,

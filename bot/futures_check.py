@@ -116,6 +116,12 @@ def _roundtrip(cfg, b, r: Report, symbol: str = "DOGE/USDT:USDT", notional: floa
         print(" Uji order Futures dibatalkan.")
         return
 
+    # Jangan sentuh simbol yang sedang ada posisinya (milik bot / manual): di net_mode order uji
+    # akan mengurangi/membalik posisi itu.
+    if any(s == symbol for (s, _side) in b.exchange_positions(any_margin=True)):
+        r.add(FAIL, "Uji roundtrip Futures", f"{symbol} sedang punya posisi terbuka -> uji dibatalkan "
+                                             "(jalankan saat tidak ada posisi di simbol ini)")
+        return
     print(f"\n UJI EKSEKUSI FUTURES ({symbol}, ~{notional} USDT notional @ {lev:.0f}x isolated)")
     px = float(b.ex.fetch_ticker(symbol)["last"])
     filled_ct = 0.0

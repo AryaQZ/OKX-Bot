@@ -108,10 +108,21 @@ class Store:
                         (time.time(), action, json.dumps(payload)))
         self.db.commit()
 
-    def pop_commands(self) -> list[tuple[str, dict]]:
-        rows = self.db.execute("SELECT id, action, payload FROM commands WHERE done=0 ORDER BY id").fetchall()
+    def pop_commands(self, max_age_s: float | None = None) -> list[tuple[str, dict]]:
+        """Ambil perintah dashboard yang belum diproses. Jika max_age_s diisi, perintah yang lebih tua
+        (mis. diklik saat bot mati) ditandai selesai tanpa dijalankan."""
+        rows = self.db.execute("SELECT id, ts, action, payload FROM commands WHERE done=0 ORDER BY id").fetchall()
         if rows:
             self.db.execute(f"UPDATE commands SET done=1 WHERE id IN ({','.join('?' * len(rows))})",
                             [r[0] for r in rows])
             self.db.commit()
-        return [(a, json.loads(p)) for _, a, p in rows]
+        now = time.time()
+        out = []
+        for _, ts, a, p in rows:
+            if max_age_s is not None and ts is not None and now - float(ts) > max_age_s:
+                import logging
+                logging.getLogger(__name__).warning("Perintah dashboard %s kedaluwarsa (%.0f mnt) -> diabaikan",
+                                                    a, (now - float(ts)) / 60)
+                continue
+            out.append((a, json.loads(p)))
+        return out

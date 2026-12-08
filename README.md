@@ -84,6 +84,37 @@ Agar bot benar-benar jalan 24/7:
 - Matikan sleep: *Settings → System → Power → Sleep: Never*.
 - Paling ideal: pakai **VPS** yang menyala 24 jam (IP-nya juga stabil untuk whitelist).
 
+### Bot Futures di VPS Linux (systemd), otomatis penuh
+
+Cukup jalankan sekali dari folder bot di VPS. Sebelumnya, hentikan dulu bot yang sedang jalan manual, karena lock hanya mengizinkan satu instance:
+
+```bash
+pkill -f "main.py futures-run"; sleep 5
+bash deploy/install_systemd.sh
+```
+
+Hasilnya:
+- Bot jalan otomatis saat VPS boot.
+- Bot restart sendiri 30 detik setelah crash atau dimatikan OOM.
+- Bot tidak ikut mati saat SSH/Termius putus.
+- `SIGTERM` (stop/restart) ditunggu sampai titik aman, jadi tidak pernah berhenti di tengah order.
+- Telegram mengirim pesan saat bot berhenti atau mati tidak normal.
+- Watchdog (`deploy/watchdog.py`) jalan tiap 2 menit dan memberi alert jika:
+  - loop macet lebih dari 5 menit,
+  - tidak ada analisa 1H lebih dari 75 menit,
+  - OKX tidak terjangkau lebih dari 10 menit, atau
+  - error terus berulang.
+
+  Watchdog hanya membaca, tidak pernah membuat order.
+- Menjalankan `main.py futures-run` kedua kali akan ditolak. Ini mencegah dua bot mengelola posisi yang sama.
+
+| Perintah | Fungsi |
+|---|---|
+| `sudo systemctl status okx-futures` | status |
+| `journalctl -u okx-futures -f` | log live (Ctrl+C keluar, bot tetap jalan) |
+| `git pull && sudo systemctl restart okx-futures` | update kode |
+| `sudo systemctl stop okx-futures` | hentikan (SL/TP tetap aktif di server OKX) |
+
 Posisi tersimpan di `data/state_live.db`. Jika bot restart, posisi lama dilanjutkan, dan saldo dicocokkan dengan akun OKX. Jika koin sudah Anda jual manual di OKX, posisi itu otomatis dihapus dari catatan bot.
 
 ### Internet putus

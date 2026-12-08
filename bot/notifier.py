@@ -24,4 +24,5 @@ class Notifier:
             if not r.ok:
                 log.warning("Telegram ditolak (%s): %s", r.status_code, r.text[:200])
         except Exception as e:  # noqa: BLE001
-            log.warning("Telegram gagal: %s", e)
+            # Pesan error requests memuat URL lengkap (berisi token bot) -> sensor sebelum masuk log
+            log.warning("Telegram gagal: %s", str(e).replace(self.token, "<TOKEN>"))
