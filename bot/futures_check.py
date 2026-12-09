@@ -67,10 +67,12 @@ def run_futures_check(cfg, roundtrip: bool = False):
 
     try:
         free = b.cash()
-        need = float(fcfg.risk.max_margin_usdt) * int(fcfg.risk.max_open_positions)
+        k_max = max([1.0] + [float(v) for v in (fcfg.risk.get("regime_size_mult") or {}).values()])
+        per_trade = float(fcfg.risk.max_margin_usdt) * k_max     # porsi per kondisi bisa menaikkan batas margin
+        need = per_trade * int(fcfg.risk.max_open_positions)
         r.add(OK if free >= fcfg.risk.min_margin_usdt else WARN,
               f"Saldo {cfg.quote} (Trading account)",
-              f"{free:,.2f} tersedia · maks terpakai {need:,.0f} ({fcfg.risk.max_open_positions}x{fcfg.risk.max_margin_usdt})")
+              f"{free:,.2f} tersedia · maks terpakai {need:,.0f} ({fcfg.risk.max_open_positions}x{per_trade:g})")
     except Exception as e:  # noqa: BLE001
         r.add(FAIL, "Saldo", str(e)[:140])
 

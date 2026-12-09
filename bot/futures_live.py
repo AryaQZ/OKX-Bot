@@ -208,8 +208,8 @@ class FuturesBot:
             f"ISOLATED {rk.leverage}x",
             f" Modal bot  : {cash:,.2f} {self.cfg.quote}"
             + (console.c(f"  (dibatasi max_usdt = {cap:,.0f})", "d") if cap else "")
-            + f"   ·   posisi {len(self.positions)}/{rk.max_open_positions}"
-            + f"   ·   maks {rk.max_margin_usdt:,.0f} {self.cfg.quote} margin/trade",
+            + f"   ·   posisi {len(self.positions)}/{rk.max_open_positions}",
+            self._banner_sizing_line(rk),
             f" Strategi   : DUAL ENGINE — Connors RSI({int(st.get('rsi_period', 2))}) + Breakout{int(st.get('breakout_lookback', 20))} · Tren 4H + EMA{st.get('ema_trend', 200)} + BTC + Dom{oi_txt}",
             f" Entry      : Risk-On → {console.c('LONG', 'g', 'b')} (RSI<{int(st.rsi_long)} mantul{long_brk_txt}) · "
             f"Risk-Off → {console.c('SHORT', 'r', 'b')} (RSI>{int(st.rsi_short)} turun{short_brk_txt})",
@@ -221,6 +221,21 @@ class FuturesBot:
             console.c("═" * console.W, "d"),
         ]
         console.out.info("\n".join(lines))
+
+    def _banner_sizing_line(self, rk) -> str:
+        """Baris porsi di banner: risiko & margin maks dasar, lalu pengali per kondisi (regime_size_mult)."""
+        q = self.cfg.quote
+        risk, mmax = float(rk.risk_per_trade_pct), float(rk.max_margin_usdt)
+        base = f" Porsi      : risiko {risk:g}%/trade · maks {mmax:,.0f} {q} margin/trade"
+        groups: dict[float, list[str]] = {}
+        for reg, k in (rk.get("regime_size_mult") or {}).items():
+            if float(k) != 1.0:
+                groups.setdefault(float(k), []).append(str(reg))
+        if not groups:
+            return base
+        parts = [f"{k:g}x {'/'.join(regs) if len(regs) <= 2 else 'kondisi langka'} ≤{mmax * k:,.0f}"
+                 for k, regs in sorted(groups.items(), reverse=True)]
+        return base + " (dasar)\n" + " " * 14 + " · ".join(parts)
 
     def _refresh_universe(self):
         u = self.fcfg.universe
