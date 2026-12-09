@@ -52,15 +52,41 @@ class FuturesPosition:
         return cls(**d)
 
 
-def entry_fcfg_for(row, fcfg):
-    """Config sizing untuk 1 sinyal: sinyal mode NEUTRAL memakai risiko & margin maks yang lebih kecil."""
-    if not bool(row.get("is_neutral_sig", False)):
-        return fcfg
+LONG_REGIMES = ("ALTSEASON", "RISK_ON", "BTC_LED", "ALT_ROTATE")
+SHORT_REGIMES = ("BTC_DOMINANT", "RISK_OFF", "ALT_BLEED")
+
+
+def regime_size_mult(regime, side: str, fcfg) -> float:
+    """Pengali porsi per kondisi dominance (futures.risk.regime_size_mult). Hanya berlaku jika arah entry
+    sama dengan arah kondisinya (long di kondisi long, short di kondisi short); selain itu 1.0.
+    NEUTRAL tidak pernah dikali (sudah punya ukuran sendiri: neutral_risk_pct)."""
+    m = fcfg.risk.get("regime_size_mult") or {}
+    reg = str(regime or "")
+    if not m or (side == "long" and reg not in LONG_REGIMES) or (side == "short" and reg not in SHORT_REGIMES):
+        return 1.0
+    return float(m.get(reg, 1.0))
+
+
+def entry_fcfg_for(row, fcfg, side: str | None = None):
+    """Config sizing untuk 1 sinyal:
+    - sinyal mode NEUTRAL memakai risiko & margin maks yang lebih kecil;
+    - porsi per kondisi dominance: risiko per trade & batas margin dikali regime_size_mult
+      (riset D4: BTC_LED & RISK_OFF 1.15x, RISK_ON 0.75x, kondisi langka 0.5x)."""
     import copy
-    st = fcfg.strategy
-    out = copy.deepcopy(fcfg)
-    out["risk"]["risk_per_trade_pct"] = float(st.get("neutral_risk_pct", 1.5))
-    out["risk"]["max_margin_usdt"] = float(st.get("neutral_max_margin_usdt", 35.0))
+    out = fcfg
+    if bool(row.get("is_neutral_sig", False)):
+        st = fcfg.strategy
+        out = copy.deepcopy(fcfg)
+        out["risk"]["risk_per_trade_pct"] = float(st.get("neutral_risk_pct", 1.5))
+        out["risk"]["max_margin_usdt"] = float(st.get("neutral_max_margin_usdt", 35.0))
+    if side is None:
+        side = "long" if bool(row.get("long_sig", False)) else "short"
+    k = regime_size_mult(row.get("regime", ""), side, fcfg)
+    if k != 1.0:
+        out = copy.deepcopy(out)
+        for key in ("risk_per_trade_pct", "max_margin_usdt", "max_margin_pct"):
+            if out["risk"].get(key):
+                out["risk"][key] = float(out["risk"][key]) * k
     return out
 
 

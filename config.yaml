@@ -237,6 +237,19 @@ futures:
     max_hold_bars: 60         # time stop: 60 jam tanpa progres >= 0.5R -> tutup
     daily_loss_limit_pct: 5.0
     cooldown_bars: 6
+    # Porsi per kondisi dominance (riset D4, lihat bot/futures_risk.py regime_size_mult):
+    # risiko per trade & batas margin dikali angka ini, hanya jika arah entry = arah kondisinya.
+    # Tidak tercantum / NEUTRAL = 1.0. Kembali ke ukuran lama: hapus blok ini atau isi semua 1.0.
+    # Backtest IS/OOS: +119%/+60% -> +139%/+69%, DD -16.6%/-24.3% -> -15.7%/-23.1% (juga menang di
+    # slippage 2x & tanpa 3 koin terbaik). Risiko rata-rata ~0.98x (dipindah, bukan ditambah).
+    regime_size_mult:
+      BTC_LED: 1.15           # long andalan (WR 67% IS & OOS)  -> risiko ~2.9% modal
+      RISK_OFF: 1.15          # short andalan (WR 63-65%)       -> risiko ~2.9% modal
+      RISK_ON: 0.75           # long paling tidak stabil         -> risiko ~1.9% modal
+      ALTSEASON: 0.5          # kondisi langka (2-5% waktu), hasil campur -> risiko ~1.25% modal
+      ALT_ROTATE: 0.5
+      BTC_DOMINANT: 0.5
+      ALT_BLEED: 0.5
   drought:                    # SLOT "HARI SEPI" (lihat bot/futures_drought.py). Matikan: enabled: false
                               # syarat searah BTC 1H+4H tetap wajib untuk trade hari sepi
     enabled: true

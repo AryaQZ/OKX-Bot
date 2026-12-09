@@ -181,7 +181,7 @@ def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbos
             if (near and n_near >= dc["slots"]) or (not near and len(positions) - n_near >= mp):
                 continue
             entry = float(row["close"]) * (1.0 + slip if side == "long" else 1.0 - slip)
-            plan = plan_futures_entry(side, entry, float(row["atr"]), equity, cash, entry_fcfg_for(row, fcfg))
+            plan = plan_futures_entry(side, entry, float(row["atr"]), equity, cash, entry_fcfg_for(row, fcfg, side))
             if plan and near:
                 plan = fd.scale_plan(plan, dc, fcfg)
             if not plan:

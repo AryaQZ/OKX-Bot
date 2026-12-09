@@ -31,6 +31,7 @@ from .futures_risk import (
     futures_unrealized_pnl,
     on_futures_candle_close,
     plan_futures_entry,
+    regime_size_mult,
 )
 from .futures_strategy import btc_wait_reason, compute_futures_signals, explain_futures
 from . import futures_drought as fd
@@ -756,8 +757,10 @@ class FuturesBot:
         wib = (self.last_bar_for_print + pd.Timedelta(hours=8)).strftime("%d %b %H:%M WIB")
         lines = [f"⏱ FUTURES 1H | {wib}"]
         if dom:
-            _, mode, gate = self._market_mode(dom, rows)
-            lines.append(f"Pasar: {dom['regime']} ({dom['regime_score']:+d}) -> {mode}")
+            kind, mode, gate = self._market_mode(dom, rows)
+            k_reg = regime_size_mult(dom["regime"], kind, self.fcfg) if kind != "neutral" else 1.0
+            lines.append(f"Pasar: {dom['regime']} ({dom['regime_score']:+d}) -> {mode}"
+                         + (f" | porsi {k_reg:g}x" if k_reg != 1.0 else ""))
             if gate:
                 lines.append(f"⚠ Entry tertahan: {gate} (wajib searah BTC 1H+4H)")
             lines.append(f"USDT.D: {dom['usdt_d']:.2f}% | BTC.D: {dom['btc_d']:.2f}%")
@@ -985,7 +988,7 @@ class FuturesBot:
                     continue
             cash = self.cash()
             price = float(row["close"])
-            plan = plan_futures_entry(side, price, float(row["atr"]), eq, cash, entry_fcfg_for(row, self.fcfg))
+            plan = plan_futures_entry(side, price, float(row["atr"]), eq, cash, entry_fcfg_for(row, self.fcfg, side))
             if plan and near:
                 plan = fd.scale_plan(plan, dc, self.fcfg)     # ukuran 0.5x
             if not plan:
@@ -1038,6 +1041,7 @@ class FuturesBot:
             except Exception as e:  # noqa: BLE001
                 log.error("%s: pasang 2-OCO gagal (akan dicoba ulang otomatis di monitor): %s", sym, e)
 
+            k_reg = regime_size_mult(row["regime"], side, self.fcfg)
             console.event(
                 "BUY" if side == "long" else "SELL", sym,
                 f"OPEN {side.upper()} {lev:.0f}x @ {console.px(avg)} · margin {p.margin:.2f} USDT "
@@ -1047,6 +1051,7 @@ class FuturesBot:
             self.notify.send(
                 f"FUTURES {side.upper()} {sym} ({lev:.0f}x)"
                 + (" [SLOT HARI SEPI, ukuran 0.5x]" if near else "")
+                + (f"\nporsi kondisi {row['regime']}: {k_reg:g}x" if k_reg != 1.0 else "")
                 + f"\nharga {avg:.6g} | margin {p.margin:.2f} USDT\n"
                 f"SL {p.stop:.6g} | TP1 {p.tp1:.6g} | TP2 {(p.tp2 or 0):.6g}"
                 + ("" if p.sl_algo_id else "\n⚠ OCO server GAGAL dipasang, backup monitor aktif")
