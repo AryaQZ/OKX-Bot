@@ -85,6 +85,7 @@ class FuturesBot:
         self.last_equity_ts = 0.0
         self.last_algo_check_ts = time.time()
         self.last_pos_print = time.time()
+        self._last_pos_report_slot: int | None = None
         self.started = time.time()
 
     # ------------------------------------------------------------------
@@ -477,6 +478,50 @@ class FuturesBot:
         if price_ok and time.time() - self.last_equity_ts >= EQUITY_EVERY_S:
             self.store.record_equity(self.equity(prices, cash), cash)
             self.last_equity_ts = time.time()
+        if price_ok:
+            try:
+                self._maybe_position_report(prices)
+            except Exception as e:  # noqa: BLE001  laporan Telegram tidak boleh mengganggu monitor SL/TP
+                log.warning("Laporan posisi Telegram gagal: %s", e)
+
+    def _maybe_position_report(self, prices: dict[str, float]) -> None:
+        """Laporan singkat POSISI TERBUKA ke Telegram tiap N menit (telegram.position_report_min, default 10;
+        0 = mati), hanya jika ada posisi terbuka. Jadwal mengikuti jam (:10, :20, ... :50); slot :00 dilewati
+        karena laporan 1 jam sudah memuat posisi terbuka."""
+        mins = int(float(self.cfg.telegram.get("position_report_min", 10) or 0))
+        if mins <= 0 or not self.positions or not self.notify.enabled:
+            return
+        now = pd.Timestamp.now(tz="UTC")
+        slot = int(now.timestamp() // (mins * 60))
+        if self._last_pos_report_slot is None:
+            self._last_pos_report_slot = slot      # baru start: tunggu slot berikutnya (tidak spam saat restart)
+            return
+        if slot == self._last_pos_report_slot:
+            return
+        self._last_pos_report_slot = slot
+        if now.minute < mins and bool(self.cfg.telegram.get("hourly_summary", True)):
+            return                                  # slot awal jam: sudah tercakup laporan 1 jam
+        wib = (now + pd.Timedelta(hours=7)).strftime("%d %b %H:%M WIB")
+        lines = [f"📌 POSISI TERBUKA | {wib}"]
+        total = 0.0
+        for sym, p in self.positions.items():
+            px = prices.get(sym) or p.entry_price
+            pnl = futures_pnl_at(p, px, self.fcfg)
+            total += pnl
+            pct = pnl / p.initial_margin * 100.0 if p.initial_margin else 0.0
+            sgn = 1.0 if p.side == "long" else -1.0
+            move = (px / p.entry_price - 1.0) * 100.0 * sgn          # gerak harga searah posisi
+            d_sl = (p.stop / px - 1.0) * 100.0 * sgn                 # jarak ke SL (negatif = rugi)
+            tgt = (f"TP2 {console.px(p.tp2)} ({(p.tp2 / px - 1.0) * 100.0 * sgn:+.1f}%)" if p.tp1_done and p.tp2
+                   else f"TP1 {console.px(p.tp1)} ({(p.tp1 / px - 1.0) * 100.0 * sgn:+.1f}%)")
+            lines.append(
+                f"• {p.side.upper()} {console.base(sym)}{' 🌙' if fd.is_near(p) else ''}{' TP1✓' if p.tp1_done else ''}\n"
+                f"  {console.px(p.entry_price)} → {console.px(px)} ({move:+.2f}%)\n"
+                f"  PnL {pnl:+.2f} USDT ({pct:+.1f}% margin)\n"
+                f"  SL {console.px(p.stop)} ({d_sl:+.1f}%) | {tgt}"
+            )
+        lines.append(f"Total PnL terbuka: {total:+.2f} USDT")
+        self.notify.send("\n".join(lines))
 
     def _sync_exchange(self, prices: dict[str, float]) -> None:
         """Samakan posisi lokal dengan posisi nyata OKX: close penuh di server (SL/TP2/manual),
