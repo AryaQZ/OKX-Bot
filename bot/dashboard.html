@@ -191,7 +191,7 @@ function kpis(){
   const maxTrade = S.limits.max_position_usdt
     ? (S.is_futures ? ` · maks ${fmt(S.limits.max_position_usdt,0)} ${q} margin/trade (${S.limits.leverage||2}x)`
                     : ` · maks ${fmt(S.limits.max_position_usdt,0)} ${q}/trade`)
-    : "";
+    : (S.is_futures && S.limits.max_margin_pct ? ` · maks ${fmt(S.limits.max_margin_pct,0)}% modal margin/trade (${S.limits.leverage||2}x)` : "");
   $("k_open_s").textContent = `${S.positions.length}/${S.limits.max_positions} posisi${maxTrade}`;
   $("k_today").innerHTML = `<span class="${cls(a.today_pnl)}">${sgn(a.today_pnl)}</span>`;
   const ds = S.limits.day_start_equity;
@@ -250,7 +250,8 @@ function stratInfo(){
   const st = S.strategy_info;
   if(!st){ card.style.display="none"; return; }
   card.style.display = "";
-  $("stratTag").textContent = `ISOLATED ${st.leverage}x · maks ${fmt(st.max_margin_usdt,0)} USDT margin/trade`;
+  const capTxt = st.max_margin_usdt ? `${fmt(st.max_margin_usdt,0)} USDT` : `${fmt(st.max_margin_pct,0)}% modal`;
+  $("stratTag").textContent = `ISOLATED ${st.leverage}x · maks ${capTxt} margin/trade`;
   const rp = st.rsi_period || 2;
   const brkTxtL = (st.breakout_enabled && st.breakout_long) ? ` <b>ATAU Breakout ${st.breakout_lookback}j</b> (vol &gt; ${st.breakout_min_vol}x, ADX ≥ ${st.breakout_adx_min}, RS naik)` : "";
   const brkTxtS = (st.breakout_enabled && st.breakout_short) ? ` <b>ATAU Breakdown ${st.breakout_lookback}j</b> (vol &gt; ${st.breakout_min_vol}x, ADX ≥ ${st.breakout_adx_min}, RS turun)` : "";
@@ -268,7 +269,8 @@ function stratInfo(){
     </div>
     <div style="background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px 12px">
       <div class="meta" style="margin-bottom:4px">UKURAN &amp; RISIKO</div>
-      <div>• Maks <b>${S.limits.max_positions} posisi</b> bersamaan · margin maks <b>${fmt(st.max_margin_usdt,0)} USDT/trade</b> (notional maks <b>${fmt(st.max_margin_usdt*st.leverage,0)} USDT</b> @ ${st.leverage}x).</div>
+      <div>• Maks <b>${S.limits.max_positions} posisi</b> bersamaan · margin maks <b>${capTxt}/trade</b>${st.max_margin_usdt ? ` (notional maks <b>${fmt(st.max_margin_usdt*st.leverage,0)} USDT</b> @ ${st.leverage}x)` : ` (@ ${st.leverage}x, ikut besar modal)`}.</div>
+      <div style="margin-top:4px">• Porsi dihitung dari <b>${fmt(st.equity_use_pct||100,0)}% modal</b> yang terbaca dari OKX (compounding otomatis).</div>
       <div style="margin-top:4px">• Risiko rugi per trade dibatasi <b>${st.risk_pct}% equity</b> jika kena SL · batas rugi harian <b>${S.limits.daily_loss_limit_pct}%</b>.</div>
     </div>`;
 }

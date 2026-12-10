@@ -225,15 +225,21 @@ class FuturesBot:
     def _banner_sizing_line(self, rk) -> str:
         """Baris porsi di banner: risiko & margin maks dasar, lalu pengali per kondisi (regime_size_mult)."""
         q = self.cfg.quote
-        risk, mmax = float(rk.risk_per_trade_pct), float(rk.max_margin_usdt)
-        base = f" Porsi      : risiko {risk:g}%/trade · maks {mmax:,.0f} {q} margin/trade"
+        risk, mmax = float(rk.risk_per_trade_pct), float(rk.get("max_margin_usdt") or 0)
+        mpct, use = float(rk.get("max_margin_pct") or 0), float(rk.get("equity_use_pct") or 100)
+        if mmax > 0:
+            cap_of = lambda k: f"{mmax * k:,.0f}"                      # noqa: E731
+            base = f" Porsi      : risiko {risk:g}%/trade · maks {mmax:,.0f} {q} margin/trade"
+        else:
+            cap_of = lambda k: f"{mpct * k:.0f}%"                      # noqa: E731
+            base = f" Porsi      : {use:g}% modal dipakai · risiko {risk:g}%/trade · maks {mpct:g}% margin/trade"
         groups: dict[float, list[str]] = {}
         for reg, k in (rk.get("regime_size_mult") or {}).items():
             if float(k) != 1.0:
                 groups.setdefault(float(k), []).append(str(reg))
         if not groups:
             return base
-        parts = [f"{k:g}x {'/'.join(regs) if len(regs) <= 2 else 'kondisi langka'} ≤{mmax * k:,.0f}"
+        parts = [f"{k:g}x {'/'.join(regs) if len(regs) <= 2 else 'kondisi langka'} ≤{cap_of(k)}"
                  for k, regs in sorted(groups.items(), reverse=True)]
         return base + " (dasar)\n" + " " * 14 + " · ".join(parts)
 

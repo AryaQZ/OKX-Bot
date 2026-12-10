@@ -68,7 +68,11 @@ def run_futures_check(cfg, roundtrip: bool = False):
     try:
         free = b.cash()
         k_max = max([1.0] + [float(v) for v in (fcfg.risk.get("regime_size_mult") or {}).values()])
-        per_trade = float(fcfg.risk.max_margin_usdt) * k_max     # porsi per kondisi bisa menaikkan batas margin
+        mmax = float(fcfg.risk.get("max_margin_usdt") or 0)
+        if mmax <= 0:   # batas margin ikut modal: % dari porsi modal yang dipakai
+            use = float(fcfg.risk.get("equity_use_pct") or 100) / 100.0
+            mmax = free * use * float(fcfg.risk.get("max_margin_pct") or 0) / 100.0
+        per_trade = round(mmax * k_max, 2)     # porsi per kondisi bisa menaikkan batas margin
         need = per_trade * int(fcfg.risk.max_open_positions)
         r.add(OK if free >= fcfg.risk.min_margin_usdt else WARN,
               f"Saldo {cfg.quote} (Trading account)",

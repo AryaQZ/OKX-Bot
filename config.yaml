@@ -213,16 +213,18 @@ futures:
     neutral_adx_min: 22       # syarat kekuatan tren minimum saat pasar NEUTRAL
     neutral_rsi_short: false  # short RSI(2)>95 saat NEUTRAL dimatikan: rugi di riset IS & OOS. Long RSI & breakout tetap
     neutral_risk_pct: 1.5     # ukuran risiko lebih kecil saat NEUTRAL (1.5% vs 2.5% normal)
-    neutral_max_margin_usdt: 35  # margin maks 35 USDT/trade saat NEUTRAL (notional maks 105 USDT @ 3x)
+    neutral_max_margin_usdt: 0   # 0 = tanpa batas USDT tetap saat NEUTRAL (ikut max_margin_pct). Dulu 35
     neutral_breakout_min_vol: 2.0  # breakout LONG saat NEUTRAL: volume wajib > 2.0x rata-rata 20 bar
     neutral_breakout_adx_min: 25   # breakout LONG saat NEUTRAL: ADX >= 25 (lebih ketat dari breakout normal 22)
     max_entry_delay_min: 10   # entry baru hanya <= 10 menit setelah candle 1H tutup (cegah entry sinyal basi
                               # saat bot baru start di tengah jam / tombol "scan sekarang"); 0 = tanpa batas
   risk:
     leverage: 3               # Isolated Margin 3x (likuidasi ~30-32%, jauh di luar SL maks 7%)
-    risk_per_trade_pct: 2.5   # risiko maks 2.5% equity per trade (~4.1 USDT @ 165 USDT) jika kena SL
-    max_margin_pct: 33        # margin maks per posisi (% equity)
-    max_margin_usdt: 55       # margin maks 55 USDT/trade (-> notional maks 165 USDT @ 3x; 2 posisi = maks 110 USDT margin)
+    equity_use_pct: 90        # porsi dihitung dari 90% modal yang terbaca dari OKX (10% cadangan).
+                              # Modal dibaca ulang tiap entry -> profit otomatis ikut jadi porsi (compounding)
+    risk_per_trade_pct: 2.5   # risiko maks 2.5% (dari 90% modal) per trade jika kena SL
+    max_margin_pct: 33        # margin maks per posisi (% dari 90% modal) -> ikut besar modal
+    max_margin_usdt: 0        # 0 = tanpa batas USDT tetap (dulu 55: compounding macet di modal > ~300 USDT)
     min_margin_usdt: 5
     max_open_positions: 2
     stop_atr_mult: 2.5        # SL awal = 2.5x ATR (dipasang langsung di server OKX)

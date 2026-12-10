@@ -110,6 +110,8 @@ def plan_futures_entry(side: str, price: float, atr: float, equity: float,
         tp1 = price - float(rk.tp1_r) * r
         tp2 = price - float(rk.tp2_r) * r if rk.get("tp2_r") else None
 
+    # porsi dihitung dari equity_use_pct% modal (sisanya cadangan); default 100%
+    equity = equity * float(rk.get("equity_use_pct") or 100.0) / 100.0
     risk_usdt = equity * float(rk.risk_per_trade_pct) / 100.0
     notional_risk = risk_usdt / r * price
     caps = [notional_risk, free_cash * 0.92 * lev]
