@@ -176,6 +176,22 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
     out["long_sig"] = (main_l | neu_l).astype(bool)
     out["short_sig"] = (main_s | neu_s).astype(bool)
 
+    # ---- filter ekor bawah (riset 2026-12): candle sinyal short merah tapi ekor bawahnya panjang =
+    # pembeli sudah menahan penurunan di candle itu -> rollover belum terkonfirmasi, short dilewati.
+    wick_max = float(s.get("short_max_lower_wick", 0) or 0)
+    lw = ((np.minimum(o, c) - l) / (h - l).where(h > l)).fillna(0.0)
+    out["lower_wick"] = lw
+    wblk = (lw >= wick_max) & out["short_sig"] if wick_max > 0 else pd.Series(False, index=out.index)
+    out["wick_block"] = wblk.astype(bool)
+    out["short_sig"] = out["short_sig"] & ~out["wick_block"]
+    # cermin untuk long: candle sinyal hijau tapi ekor atasnya panjang (penjual menahan) -> long dilewati
+    uwick_max = float(s.get("long_max_upper_wick", 0) or 0)
+    uw = ((h - np.maximum(o, c)) / (h - l).where(h > l)).fillna(0.0)
+    out["upper_wick"] = uw
+    ublk = (uw >= uwick_max) & out["long_sig"] if uwick_max > 0 else pd.Series(False, index=out.index)
+    out["uwick_block"] = ublk.astype(bool)
+    out["long_sig"] = out["long_sig"] & ~out["uwick_block"]
+
     # ---- filter support (riset 2026-12): short tepat di atas support kuat sering memantul kena SL ----
     # sinyal short dilewati jika ada support >= support_min_touches sentuhan yang jaraknya dari close
     # < support_near_sl_frac x jarak SL normal (min(stop_atr_mult x ATR, max_stop_pct)).
@@ -270,6 +286,10 @@ def explain_futures(row, fcfg) -> str:
         return f"SINYAL LONG ({row['trigger']})"
     if bool(row["short_sig"]):
         return f"SINYAL SHORT ({row['trigger']})"
+    if bool(row.get("uwick_block", False)):
+        return f"long dilewati: ekor atas {float(row['upper_wick']) * 100:.0f}% (penjual menahan)"
+    if bool(row.get("wick_block", False)):
+        return f"short dilewati: ekor bawah {float(row['lower_wick']) * 100:.0f}% (pembeli menahan)"
     if bool(row.get("sr_block", False)):
         return f"short dilewati: support kuat {float(row['sr_support']):.6g} ({int(row['sr_touches'])}x) dekat"
     reg = int(row["regime_score"])
