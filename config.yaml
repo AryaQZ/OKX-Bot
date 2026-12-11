@@ -212,6 +212,10 @@ futures:
     neutral_enabled: true     # Mode NEUTRAL Dual Strict (ADX >= 22, wajib searah BTC 1H+4H & EMA200)
     neutral_adx_min: 22       # syarat kekuatan tren minimum saat pasar NEUTRAL
     neutral_rsi_short: false  # short RSI(2)>95 saat NEUTRAL dimatikan: rugi di riset IS & OOS. Long RSI & breakout tetap
+    short_support_filter: true  # lewati short jika support kuat ada tepat di bawah (sering memantul kena SL)
+    support_min_touches: 4      # support kuat = >= 4 sentuhan (pivot 1H, 20 hari terakhir, zona 0.5 ATR)
+    support_near_sl_frac: 0.5   # "tepat di bawah" = jarak support < 0.5x jarak SL. Riset gabung SL min 1%:
+                                # IS/OOS +130%/+68% -> +152%/+79%, DD -24/-22 -> -21/-16 (6/6 kondisi lebih baik)
     neutral_risk_pct: 1.5     # ukuran risiko lebih kecil saat NEUTRAL (1.5% vs 2.5% normal)
     neutral_max_margin_usdt: 0   # 0 = tanpa batas USDT tetap saat NEUTRAL (ikut max_margin_pct). Dulu 35
     neutral_breakout_min_vol: 2.0  # breakout LONG saat NEUTRAL: volume wajib > 2.0x rata-rata 20 bar
@@ -229,6 +233,8 @@ futures:
     max_open_positions: 2
     stop_atr_mult: 2.5        # SL awal = 2.5x ATR (dipasang langsung di server OKX)
     max_stop_pct: 7.0         # SL tidak lebih jauh dari 7%
+    min_stop_pct: 1.0         # SL minimal 1% (koin tenang spt TRX dulu ~0.6%: biaya & goyangan kecil kena SL).
+                              # TP1/TP2 ikut melebar. Riset IS/OOS: lebih baik di 6/6 kondisi. 0 = nonaktif
     sl_protect_at_r: 0.6      # pelindung SL parsial: jika candle 1H tutup >= +0.6R (sebelum TP1),
     sl_protect_to_r: 0.15     # geser SL OCO ke +0.15R (posisi terkunci untung kecil). [E2] dulu -0.3
     tp1_r: 1.0                # TP1 di 1.0R -> tutup 30%, SL pindah breakeven di server OKX

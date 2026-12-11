@@ -263,7 +263,7 @@ function stratInfo(){
     </div>
     <div style="background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px 12px">
       <div class="meta" style="margin-bottom:4px">EXIT REAL-TIME DI SERVER OKX (0 dtk, tangkap wick)</div>
-      <div>• <b>OCO (SL ${st.stop_atr} ATR maks ${st.max_stop_pct}% + TP2 ${st.tp2_r||"-"}R):</b> terpasang <b>langsung di server OKX</b> — SL pakai mark price (anti wick palsu), TP2 pakai last price (tangkap wick profit).</div>
+      <div>• <b>OCO (SL ${st.stop_atr} ATR maks ${st.max_stop_pct}%${st.min_stop_pct?` min ${st.min_stop_pct}%`:""} + TP2 ${st.tp2_r||"-"}R):</b> terpasang <b>langsung di server OKX</b> — SL pakai mark price (anti wick palsu), TP2 pakai last price (tangkap wick profit).</div>
       <div style="margin-top:4px">• <b>TP1 (${st.tp1_r}R, tutup ${st.tp1_pct}%):</b> juga terpasang <b>langsung di server OKX</b> (last price). Begitu terisi, bot otomatis geser SL OCO ke <b>breakeven</b>.</div>
       <div style="margin-top:4px">• <b>Trailing (${st.trail_atr} ATR) &amp; Time Stop (${st.max_hold_bars}j):</b> geser garis trailing tiap 1H → order OCO di OKX otomatis ikut diperbarui · backup monitor tiap ${st.monitor_seconds} dtk.</div>
     </div>

@@ -203,6 +203,7 @@ def build_futures_state(cfg, store: Store, prices: _Prices) -> dict:
             "risk_pct": float(fcfg.risk.risk_per_trade_pct),
             "stop_atr": float(fcfg.risk.stop_atr_mult),
             "max_stop_pct": float(fcfg.risk.max_stop_pct),
+            "min_stop_pct": float(fcfg.risk.get("min_stop_pct") or 0),
             "tp1_r": float(fcfg.risk.tp1_r),
             "tp1_pct": int(round(float(fcfg.risk.tp1_fraction) * 100)),
             "tp2_r": float(fcfg.risk.tp2_r) if fcfg.risk.get("tp2_r") else None,

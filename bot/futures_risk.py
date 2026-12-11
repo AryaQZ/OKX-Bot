@@ -98,6 +98,9 @@ def plan_futures_entry(side: str, price: float, atr: float, equity: float,
         return None
     lev = float(rk.get("leverage", 2.0))
     r = min(float(rk.stop_atr_mult) * atr, price * float(rk.max_stop_pct) / 100.0)
+    # SL minimal (% harga): koin sangat tenang (mis. TRX) dapat SL < 1% -> biaya & goyangan kecil
+    # memakan jaraknya. TP1/TP2 ikut melebar karena kelipatan jarak SL. 0 = nonaktif.
+    r = max(r, price * float(rk.get("min_stop_pct") or 0) / 100.0)
     if r <= 0:
         return None
 

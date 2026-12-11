@@ -22,6 +22,7 @@ import pandas as pd
 
 from . import indicators as ta
 from .dominance import neutral_features
+from .sr_levels import support_below
 
 
 def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
@@ -175,6 +176,32 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
     out["long_sig"] = (main_l | neu_l).astype(bool)
     out["short_sig"] = (main_s | neu_s).astype(bool)
 
+    # ---- filter support (riset 2026-12): short tepat di atas support kuat sering memantul kena SL ----
+    # sinyal short dilewati jika ada support >= support_min_touches sentuhan yang jaraknya dari close
+    # < support_near_sl_frac x jarak SL normal (min(stop_atr_mult x ATR, max_stop_pct)).
+    blk = np.zeros(len(out), dtype=bool)
+    sup_lv = np.full(len(out), np.nan)
+    sup_n = np.zeros(len(out), dtype=int)
+    if bool(s.get("short_support_filter", False)):
+        cand = np.flatnonzero(out["short_sig"].to_numpy(bool))
+        if len(cand):
+            rk = fcfg.risk
+            cc, aa = c.to_numpy(float), out["atr"].to_numpy(float)
+            lv = support_below(h.to_numpy(float), l.to_numpy(float), cc, aa, cand,
+                               min_touches=int(s.get("support_min_touches", 4)),
+                               k=int(s.get("support_pivot_k", 5)),
+                               lookback=int(s.get("support_lookback_bars", 480)),
+                               zone_atr=float(s.get("support_zone_atr", 0.5)))
+            frac = float(s.get("support_near_sl_frac", 0.5))
+            for i, (lvl, n) in lv.items():
+                r = min(float(rk.stop_atr_mult) * aa[i], cc[i] * float(rk.max_stop_pct) / 100.0)
+                if cc[i] - lvl < frac * r:
+                    blk[i], sup_lv[i], sup_n[i] = True, lvl, n
+            out["short_sig"] = out["short_sig"] & ~pd.Series(blk, index=out.index)
+    out["sr_block"] = blk
+    out["sr_support"] = sup_lv
+    out["sr_touches"] = sup_n
+
     # Skor ranking kandidat (jika >1 sinyal di bar yang sama; sinyal utama selalu diprioritaskan)
     out["long_score"] = (
         2 * out["long_sig"].astype(int)
@@ -243,6 +270,8 @@ def explain_futures(row, fcfg) -> str:
         return f"SINYAL LONG ({row['trigger']})"
     if bool(row["short_sig"]):
         return f"SINYAL SHORT ({row['trigger']})"
+    if bool(row.get("sr_block", False)):
+        return f"short dilewati: support kuat {float(row['sr_support']):.6g} ({int(row['sr_touches'])}x) dekat"
     reg = int(row["regime_score"])
     l_min = int(s.get("long_min_regime_score", 1))
     s_max = int(s.get("short_max_regime_score", -1))
