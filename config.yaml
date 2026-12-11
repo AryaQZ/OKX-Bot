@@ -215,9 +215,8 @@ futures:
     short_max_lower_wick: 0.4   # lewati short jika candle sinyal ekor bawahnya >= 40% tinggi candle (pembeli menahan).
                                 # Riset: ambang 0.3-0.6 semua membantu; 0.4 lebih baik di 6/6 kondisi. Versi long
                                 # (ekor atas) ditolak. 0 = nonaktif
-    long_max_upper_wick: 0.4    # cermin utk long: lewati long jika ekor atas candle sinyal >= 40%. Dipasang atas
-                                # keputusan user. Catatan riset: IS +175% -> +121%, DD -20% -> -27% (lebih buruk).
-                                # Matikan: 0
+    long_max_upper_wick: 0      # cermin utk long (lewati long jika ekor atas candle sinyal >= nilai ini) = NONAKTIF.
+                                # Riset: 0.4 menurunkan hasil (IS +175% -> +121%, DD -20% -> -27%)
     short_support_filter: true  # lewati short jika support kuat ada tepat di bawah (sering memantul kena SL)
     support_min_touches: 4      # support kuat = >= 4 sentuhan (pivot 1H, 20 hari terakhir, zona 0.5 ATR)
     support_near_sl_frac: 0.5   # "tepat di bawah" = jarak support < 0.5x jarak SL. Riset gabung SL min 1%:
