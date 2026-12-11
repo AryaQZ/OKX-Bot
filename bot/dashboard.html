@@ -271,7 +271,7 @@ function stratInfo(){
       <div class="meta" style="margin-bottom:4px">UKURAN &amp; RISIKO</div>
       <div>• Maks <b>${S.limits.max_positions} posisi</b> bersamaan · margin maks <b>${capTxt}/trade</b>${st.max_margin_usdt ? ` (notional maks <b>${fmt(st.max_margin_usdt*st.leverage,0)} USDT</b> @ ${st.leverage}x)` : ` (@ ${st.leverage}x, ikut besar modal)`}.</div>
       <div style="margin-top:4px">• Porsi dihitung dari <b>${fmt(st.equity_use_pct||100,0)}% modal</b> yang terbaca dari OKX (compounding otomatis).</div>
-      <div style="margin-top:4px">• Risiko rugi per trade dibatasi <b>${st.risk_pct}% equity</b> jika kena SL · batas rugi harian <b>${S.limits.daily_loss_limit_pct}%</b>.</div>
+      <div style="margin-top:4px">• Risiko rugi per trade dibatasi <b>${st.risk_pct}% dari ${fmt(st.equity_use_pct||100,0)}% modal</b> jika kena SL (× porsi kondisi pasar; NEUTRAL lebih kecil) · batas rugi harian <b>${S.limits.daily_loss_limit_pct}%</b>.</div>
     </div>`;
 }
 

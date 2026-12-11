@@ -76,7 +76,8 @@ def run_futures_check(cfg, roundtrip: bool = False):
         need = per_trade * int(fcfg.risk.max_open_positions)
         r.add(OK if free >= fcfg.risk.min_margin_usdt else WARN,
               f"Saldo {cfg.quote} (Trading account)",
-              f"{free:,.2f} tersedia · maks terpakai {need:,.0f} ({fcfg.risk.max_open_positions}x{per_trade:g})")
+              f"{free:,.2f} tersedia · maks terpakai ~{need:,.0f} ({fcfg.risk.max_open_positions}x{per_trade:g}, "
+              f"perkiraan dari saldo bebas)")
     except Exception as e:  # noqa: BLE001
         r.add(FAIL, "Saldo", str(e)[:140])
 

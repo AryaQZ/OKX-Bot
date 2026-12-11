@@ -267,6 +267,8 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
         ],
         "",
     )
+    # sinyal yang dibatalkan filter: kosongkan trigger agar scan/dashboard menampilkan alasan dilewati
+    out.loc[out["wick_block"] | out["uwick_block"] | out["sr_block"], "trigger"] = ""
     return out
 
 

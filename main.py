@@ -176,12 +176,12 @@ def cmd_futures_scan(cfg, args):
                  else "NETRAL (tunggu arah)")
     print(f"  REGIME {d.regime} ({sc:+d})  ->  {mode_hint}")
 
-    btc = md.ohlcv("BTC/USDT:USDT", "1h", max(300, cfg.candles))
+    btc = md.ohlcv("BTC/USDT:USDT", "1h", max(600, cfg.candles))   # = bot live (EMA200 & support 480 candle)
     syms = md.filter_symbols(args.symbols, cfg) if args.symbols else md.universe(cfg)
     rows = {}
     for s in syms:
         try:
-            df = md.ohlcv(s, "1h", max(300, cfg.candles))
+            df = md.ohlcv(s, "1h", max(600, cfg.candles))
             if len(df) < 210:
                 continue
             r = compute_futures_signals(df, btc, domf, fcfg).iloc[-1]
