@@ -22,7 +22,7 @@ import pandas as pd
 
 from . import indicators as ta
 from .dominance import neutral_features
-from .sr_levels import support_below
+from .sr_levels import resistance_above, support_below
 
 
 def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
@@ -218,6 +218,30 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
     out["sr_support"] = sup_lv
     out["sr_touches"] = sup_n
 
+    # ---- cermin untuk long: lewati long jika resistance kuat ada tepat di atas (sering ditolak kena SL) ----
+    rblk = np.zeros(len(out), dtype=bool)
+    res_lv = np.full(len(out), np.nan)
+    res_n = np.zeros(len(out), dtype=int)
+    if bool(s.get("long_resistance_filter", False)):
+        cand = np.flatnonzero(out["long_sig"].to_numpy(bool))
+        if len(cand):
+            rk = fcfg.risk
+            cc, aa = c.to_numpy(float), out["atr"].to_numpy(float)
+            lv = resistance_above(h.to_numpy(float), l.to_numpy(float), cc, aa, cand,
+                                  min_touches=int(s.get("resistance_min_touches", s.get("support_min_touches", 4))),
+                                  k=int(s.get("support_pivot_k", 5)),
+                                  lookback=int(s.get("support_lookback_bars", 480)),
+                                  zone_atr=float(s.get("support_zone_atr", 0.5)))
+            frac = float(s.get("resistance_near_sl_frac", s.get("support_near_sl_frac", 0.5)))
+            for i, (lvl, n) in lv.items():
+                r = min(float(rk.stop_atr_mult) * aa[i], cc[i] * float(rk.max_stop_pct) / 100.0)
+                if lvl - cc[i] < frac * r:
+                    rblk[i], res_lv[i], res_n[i] = True, lvl, n
+            out["long_sig"] = out["long_sig"] & ~pd.Series(rblk, index=out.index)
+    out["res_block"] = rblk
+    out["res_level"] = res_lv
+    out["res_touches"] = res_n
+
     # Skor ranking kandidat (jika >1 sinyal di bar yang sama; sinyal utama selalu diprioritaskan)
     out["long_score"] = (
         2 * out["long_sig"].astype(int)
@@ -268,7 +292,7 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
         "",
     )
     # sinyal yang dibatalkan filter: kosongkan trigger agar scan/dashboard menampilkan alasan dilewati
-    out.loc[out["wick_block"] | out["uwick_block"] | out["sr_block"], "trigger"] = ""
+    out.loc[out["wick_block"] | out["uwick_block"] | out["sr_block"] | out["res_block"], "trigger"] = ""
     return out
 
 
@@ -290,6 +314,8 @@ def explain_futures(row, fcfg) -> str:
         return f"SINYAL SHORT ({row['trigger']})"
     if bool(row.get("uwick_block", False)):
         return f"long dilewati: ekor atas {float(row['upper_wick']) * 100:.0f}% (penjual menahan)"
+    if bool(row.get("res_block", False)):
+        return f"long dilewati: resistance kuat {float(row['res_level']):.6g} ({int(row['res_touches'])}x) dekat"
     if bool(row.get("wick_block", False)):
         return f"short dilewati: ekor bawah {float(row['lower_wick']) * 100:.0f}% (pembeli menahan)"
     if bool(row.get("sr_block", False)):

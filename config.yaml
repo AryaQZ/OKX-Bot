@@ -215,12 +215,16 @@ futures:
     short_max_lower_wick: 0.4   # lewati short jika candle sinyal ekor bawahnya >= 40% tinggi candle (pembeli menahan).
                                 # Riset: ambang 0.3-0.6 semua membantu; 0.4 lebih baik di 6/6 kondisi. Versi long
                                 # (ekor atas) ditolak. 0 = nonaktif
-    long_max_upper_wick: 0      # cermin utk long (lewati long jika ekor atas candle sinyal >= nilai ini) = NONAKTIF.
-                                # Riset: 0.4 menurunkan hasil (IS +175% -> +121%, DD -20% -> -27%)
+    long_max_upper_wick: 0.4    # cermin utk long: lewati long jika ekor atas candle sinyal >= 40% (penjual menahan).
+                                # Dipasang atas keputusan user (LONG = SHORT). 0 = nonaktif
     short_support_filter: true  # lewati short jika support kuat ada tepat di bawah (sering memantul kena SL)
     support_min_touches: 4      # support kuat = >= 4 sentuhan (pivot 1H, 20 hari terakhir, zona 0.5 ATR)
     support_near_sl_frac: 0.5   # "tepat di bawah" = jarak support < 0.5x jarak SL. Riset gabung SL min 1%:
                                 # IS/OOS +130%/+68% -> +152%/+79%, DD -24/-22 -> -21/-16 (6/6 kondisi lebih baik)
+    long_resistance_filter: true  # cermin utk long: lewati long jika resistance kuat (>= 4 sentuhan) jaraknya
+                                  # < 0.5x jarak SL di atas close. Dipasang atas keputusan user (LONG = SHORT)
+    resistance_min_touches: 4
+    resistance_near_sl_frac: 0.5
     neutral_risk_pct: 1.5     # ukuran risiko lebih kecil saat NEUTRAL (1.5% vs 2.5% normal)
     neutral_max_margin_usdt: 0   # 0 = tanpa batas USDT tetap saat NEUTRAL (ikut max_margin_pct). Dulu 35
     neutral_breakout_min_vol: 2.0  # breakout LONG saat NEUTRAL: volume wajib > 2.0x rata-rata 20 bar
