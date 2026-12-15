@@ -260,7 +260,8 @@ futures:
                               # sl_protect_to_r jangan > 0.15 (0.20 menurunkan PnL OOS)
     tp2_r: 2.5                # TP2 di 2.5R -> tutup semua sisa
     trail_atr_mult: 2.5       # trailing stop 2.5 ATR setelah TP1 / +1R
-    max_hold_bars: 60         # time stop: 60 jam tanpa progres >= 0.5R -> tutup
+    max_hold_bars: 48         # time stop: 48 jam tanpa progres >= 0.5R -> tutup. Riset 2026-12 (4 thn, tanpa slot
+                              # sepi): 60 jam +161.7% DD -38.6 | 48 jam +196.3% DD -36.5 | 36 jam +183.5% | 24 jam lebih buruk
     daily_loss_limit_pct: 5.0
     cooldown_bars: 6
     # Porsi per kondisi dominance (riset D4, lihat bot/futures_risk.py regime_size_mult):
@@ -278,7 +279,8 @@ futures:
       ALT_BLEED: 0.5
   drought:                    # SLOT "HARI SEPI" (lihat bot/futures_drought.py). Matikan: enabled: false
                               # syarat searah BTC 1H+4H tetap wajib untuk trade hari sepi
-    enabled: true
+    enabled: false            # DIMATIKAN (riset 2026-12, 4 thn): 233 trade hampir-lolos total -2.5 USDT, 2023 -16R.
+                              # Tanpa slot sepi: +153% DD -44.5 -> +162% DD -38.6 (2023 -29% -> -16%)
     cut_hour_wib: 14          # belum ada entry hari ini (WIB) s/d jam ini -> boleh 1 trade "hampir lolos"
     size_mult: 0.5            # ukuran 0.5x trade normal (margin min tetap min_margin_usdt)
     slots: 1                  # slot terpisah dari max_open_positions (maks 2 normal + 1 hari sepi)
