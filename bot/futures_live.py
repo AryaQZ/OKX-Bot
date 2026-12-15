@@ -33,7 +33,8 @@ from .futures_risk import (
     plan_futures_entry,
     regime_size_mult,
 )
-from .futures_strategy import btc_wait_reason, compute_futures_signals, explain_futures
+from .futures_strategy import (BTC_SWAP, btc_long_route_on, btc_wait_reason, compute_futures_signals,
+                               explain_futures, is_btc_symbol, long_routes_on)
 from . import futures_drought as fd
 from .notifier import Notifier
 from .state import Store
@@ -691,21 +692,23 @@ class FuturesBot:
         bar = self.last_bar_for_print
         # 600 candle: EMA200 butuh histori panjang agar nilainya sama dengan backtest (bobot seed < 0.3%)
         n_candles = max(600, int(cfg.candles))
-        btc = self.md.ohlcv("BTC/USDT:USDT", cfg.timeframe, n_candles)
+        btc = self.md.ohlcv(BTC_SWAP, cfg.timeframe, n_candles)
         if not len(btc) or btc.index[-1] < bar:
             raise DataIncomplete(f"candle BTC SWAP {bar:%H:%M} UTC belum tersedia dari OKX")
 
-        symbols = list(dict.fromkeys(list(self.positions) + self.universe))
+        # rute long BTC aktif -> BTC ikut dipindai (tetap di universe.exclude agar tidak masuk daftar alt)
+        extra = [BTC_SWAP] if btc_long_route_on(fcfg) else []
+        symbols = list(dict.fromkeys(list(self.positions) + self.universe + extra))
         rows, failed, dfs = {}, [], {}
         for sym in symbols:
             try:
-                df = self.md.ohlcv(sym, cfg.timeframe, n_candles)
+                df = btc if sym == BTC_SWAP else self.md.ohlcv(sym, cfg.timeframe, n_candles)
                 if len(df) < 210:
                     continue
                 if df.index[-1] < bar:
                     failed.append(sym)
                     continue
-                rows[sym] = compute_futures_signals(df, btc, domf, fcfg).iloc[-1]
+                rows[sym] = compute_futures_signals(df, btc, domf, fcfg, symbol=sym).iloc[-1]
                 dfs[sym] = df
             except ccxt.NetworkError as e:
                 failed.append(sym)
@@ -802,8 +805,15 @@ class FuturesBot:
         + alasan jika entry arah itu masih tertahan syarat BTC 1H+4H."""
         st = self.fcfg.strategy
         sc = int(dom["regime_score"])
-        if sc >= int(st.long_min_regime_score) and not dom["block"]:
+        routes = long_routes_on(self.fcfg)
+        if routes and not dom["block"] and dom["regime"] in (st.get("long_btc_regimes") or []):
+            kind, label = "long", "LONG BTC (BTC-led)"
+        elif routes and not dom["block"] and dom["regime"] in (st.get("long_alt_regimes") or []):
+            kind, label = "long", "LONG ALT (Altseason)"
+        elif (not routes) and sc >= int(st.long_min_regime_score) and not dom["block"]:
             kind, label = "long", "LONG (Risk-On)"
+        elif routes and sc > int(st.short_max_regime_score) and not dom["block"]:
+            kind, label = "neutral", "TUNGGU (long hanya BTC_LED/ALTSEASON)"
         elif sc <= int(st.short_max_regime_score) or dom["block"]:
             kind, label = "short", "SHORT (Risk-Off)"
         elif bool(st.get("neutral_enabled", False)):
@@ -926,7 +936,10 @@ class FuturesBot:
             if bool(self.fcfg.strategy.get("oi_filter_enabled", False)) else ""
         )
         L.append(console.c(
-            f" Strategi: DUAL ENGINE (RSI({int(self.fcfg.strategy.get('rsi_period', 2))}) + Breakout{int(self.fcfg.strategy.get('breakout_lookback', 20))}) + Tren 4H + EMA{self.fcfg.strategy.get('ema_trend', 200)}{oi_tag} · "
+            (f" Strategi: SHORT RSI({int(self.fcfg.strategy.get('rsi_period', 2))}) · LONG BTC Donchian{int(self.fcfg.strategy.get('long_btc_donchian', 55))} / ALT Breakout{int(self.fcfg.strategy.get('breakout_lookback', 20))} per regime"
+             if long_routes_on(self.fcfg) else
+             f" Strategi: DUAL ENGINE (RSI({int(self.fcfg.strategy.get('rsi_period', 2))}) + Breakout{int(self.fcfg.strategy.get('breakout_lookback', 20))})")
+            + f" + Tren 4H + EMA{self.fcfg.strategy.get('ema_trend', 200)}{oi_tag} · "
             f"Exit: 2-OCO server OKX", "d"
         ))
         if self.positions:
@@ -998,9 +1011,13 @@ class FuturesBot:
                    and n_near_now < dc["slots"])
         cands = []
         for sym, r in rows.items():
-            if sym in self.positions or sym.startswith("BTC/"):
+            if sym in self.positions:
                 continue
-            if not self.md.allowed(sym, self.cfg):
+            if is_btc_symbol(sym):
+                # BTC hanya lewat rute long BTC (tidak pernah short / slot sepi)
+                if not (btc_long_route_on(self.fcfg) and self.md.allowed(sym)):
+                    continue
+            elif not self.md.allowed(sym, self.cfg):
                 continue
             if pd.Timestamp(cooldown.get(sym, "1970-01-01T00:00:00Z")) > now:
                 continue
@@ -1008,7 +1025,7 @@ class FuturesBot:
                 cands.append((int(r["long_score"]), float(r["vol_ratio"]), "long", sym, r, False))
             elif bool(r["short_sig"]):
                 cands.append((int(r["short_score"]), float(r["vol_ratio"]), "short", sym, r, False))
-            elif near_ok:
+            elif near_ok and not is_btc_symbol(sym):
                 nc = self._near_candidate(sym, dc)
                 if nc:
                     cands.append((nc[0], nc[1], nc[2], sym, nc[3], True))
@@ -1157,7 +1174,8 @@ class FuturesBot:
 
         def get(j):
             try:
-                d = compute_futures_signals(df, ctx["btc"], ctx["domf"], fd.relaxed_fcfg(self.fcfg, fd.TIERS[j][1]))
+                d = compute_futures_signals(df, ctx["btc"], ctx["domf"], fd.relaxed_fcfg(self.fcfg, fd.TIERS[j][1]),
+                                            symbol=sym)
                 r = d.iloc[-1]
                 return r if d.index[-1] == self.last_bar_for_print else None
             except Exception as e:  # noqa: BLE001

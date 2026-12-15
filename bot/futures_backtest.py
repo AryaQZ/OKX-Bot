@@ -22,7 +22,7 @@ from .futures_risk import (
     on_futures_candle_close,
     plan_futures_entry,
 )
-from .futures_strategy import compute_futures_signals
+from .futures_strategy import BTC_SWAP, btc_long_route_on, compute_futures_signals, is_btc_symbol
 from . import futures_drought as fd
 
 log = logging.getLogger(__name__)
@@ -55,10 +55,13 @@ def load_futures_data(cfg, symbols: list[str], days: int):
 def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbose: bool = True):
     fcfg = cfg.futures
     domf = dominance_features(dom, cfg) if (use_dominance and len(dom) > 60) else None
-    sig = {s: compute_futures_signals(df, btc, domf, fcfg) for s, df in data.items()}
+    if btc_long_route_on(fcfg) and BTC_SWAP not in data and btc is not None and len(btc):
+        data = {**data, BTC_SWAP: btc}   # rute long BTC: BTC ikut diperdagangkan (sama dengan bot live)
+    sig = {s: compute_futures_signals(df, btc, domf, fcfg, symbol=s) for s, df in data.items()}
     # Slot "hari sepi": sinyal hampir-lolos per tier (aturan sama, syarat dilonggarkan)
     dc = fd.drought_cfg(fcfg)
-    nm_sig = ([{s: compute_futures_signals(df, btc, domf, fd.relaxed_fcfg(fcfg, ov)) for s, df in data.items()}
+    nm_sig = ([{s: compute_futures_signals(df, btc, domf, fd.relaxed_fcfg(fcfg, ov), symbol=s)
+                for s, df in data.items()}
                for _, ov in fd.TIERS] if dc else [])
     last_entry_wib = None
     timeline = sorted(set().union(*[d.index[WARMUP:] for d in sig.values()]))
@@ -170,7 +173,7 @@ def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbos
                 cands.append((int(row["long_score"]), float(row["vol_ratio"]), "long", sym, row, False))
             elif row["short_sig"]:
                 cands.append((int(row["short_score"]), float(row["vol_ratio"]), "short", sym, row, False))
-            elif drought:
+            elif drought and not is_btc_symbol(sym):
                 nc = fd.near_candidate([ns[sym].loc[t] if t in ns[sym].index else None for ns in nm_sig], t, dc)
                 if nc:
                     cands.append((nc[0], nc[1], nc[2], sym, nc[3], True))

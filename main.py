@@ -160,7 +160,8 @@ def cmd_futures_check(cfg, args):
 def cmd_futures_scan(cfg, args):
     from bot.dominance import DominanceFeed, dominance_features
     from bot.futures_exchange import FuturesMarketData
-    from bot.futures_strategy import compute_futures_signals, explain_futures
+    from bot.futures_strategy import (BTC_SWAP, btc_long_route_on, compute_futures_signals, explain_futures,
+                                      long_routes_on)
 
     fcfg = cfg.futures
     md = FuturesMarketData()
@@ -171,20 +172,31 @@ def cmd_futures_scan(cfg, args):
     print(f"  USDT.D {d.usdt_d:.3f}%  trend {d.usdt_trend:+d}  RSI {d.usdt_rsi:.0f}")
     print(f"  BTC.D  {d.btc_d:.2f}%  trend {d.btc_trend:+d}")
     sc = int(d.regime_score)
-    mode_hint = ("MODE LONG (Risk-On)" if sc >= int(fcfg.strategy.long_min_regime_score) and not bool(d.dom_block)
+    st = fcfg.strategy
+    if long_routes_on(fcfg) and not bool(d.dom_block) and d.regime in (st.get("long_btc_regimes") or []):
+        mode_hint = "MODE LONG BTC (BTC-led)"
+    elif long_routes_on(fcfg) and not bool(d.dom_block) and d.regime in (st.get("long_alt_regimes") or []):
+        mode_hint = "MODE LONG ALT (Altseason)"
+    elif long_routes_on(fcfg):
+        mode_hint = ("MODE SHORT (Risk-Off)" if sc <= int(st.short_max_regime_score) or bool(d.dom_block)
+                     else "TUNGGU (long hanya BTC_LED/ALTSEASON)")
+    else:
+        mode_hint = ("MODE LONG (Risk-On)" if sc >= int(fcfg.strategy.long_min_regime_score) and not bool(d.dom_block)
                  else "MODE SHORT (Risk-Off)" if sc <= int(fcfg.strategy.short_max_regime_score) or bool(d.dom_block)
-                 else "NETRAL (tunggu arah)")
+                     else "NETRAL (tunggu arah)")
     print(f"  REGIME {d.regime} ({sc:+d})  ->  {mode_hint}")
 
-    btc = md.ohlcv("BTC/USDT:USDT", "1h", max(600, cfg.candles))   # = bot live (EMA200 & support 480 candle)
+    btc = md.ohlcv(BTC_SWAP, "1h", max(600, cfg.candles))   # = bot live (EMA200 & support 480 candle)
     syms = md.filter_symbols(args.symbols, cfg) if args.symbols else md.universe(cfg)
+    if btc_long_route_on(fcfg) and not args.symbols:
+        syms = [BTC_SWAP] + [x for x in syms if x != BTC_SWAP]   # rute long BTC: BTC ikut dipindai
     rows = {}
     for s in syms:
         try:
-            df = md.ohlcv(s, "1h", max(600, cfg.candles))
+            df = btc if s == BTC_SWAP else md.ohlcv(s, "1h", max(600, cfg.candles))
             if len(df) < 210:
                 continue
-            r = compute_futures_signals(df, btc, domf, fcfg).iloc[-1]
+            r = compute_futures_signals(df, btc, domf, fcfg, symbol=s).iloc[-1]
             rows[s] = {
                 "close": float(r["close"]),
                 "side": str(r["signal_side"]) or "-",

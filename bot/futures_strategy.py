@@ -14,6 +14,14 @@ Logika tervalidasi backtest 180 hari (In-Sample & Out-of-Sample, 6/6 bulan profi
     - Koin tren turun: close < EMA200 (1H) & tren 4H turun
     - Trigger dead-cat bounce rollover: RSI(14) candle sebelumnya > rsi_short (60),
       lalu berbalik <= 60 dengan candle merah (close < open) dan volume > min_vol_ratio
+
+  RUTE LONG per regime dominance (long_routes_enabled, riset 2026-12, backtest 4 tahun):
+    Scanner USDT.D & BTC.D menentukan KE MANA long diarahkan; long altcoin RSI(2) dip & long mode
+    NEUTRAL dimatikan (rugi di semua regime). Syarat tren (EMA200, 4H, BTC 1H+4H naik) & filter
+    pelindung (ekor atas, resistance, OI) tetap berlaku.
+    - BTC_LED   (USDT.D turun, BTC.D naik)  -> long BTC: close tembus high long_btc_donchian bar + ADX
+    - ALTSEASON (USDT.D turun, BTC.D turun) -> long altcoin: breakout 20 bar + volume (engine breakout)
+    - regime lain -> tidak ada long. BTC tidak pernah di-short.
 """
 from __future__ import annotations
 
@@ -25,8 +33,24 @@ from .dominance import neutral_features
 from .sr_levels import resistance_above, support_below
 
 
+BTC_SWAP = "BTC/USDT:USDT"
+
+
+def is_btc_symbol(symbol: str | None) -> bool:
+    return bool(symbol) and str(symbol).split("/")[0].upper() == "BTC"
+
+
+def long_routes_on(fcfg) -> bool:
+    return bool(fcfg.strategy.get("long_routes_enabled", False))
+
+
+def btc_long_route_on(fcfg) -> bool:
+    """BTC ikut di-scan & boleh di-entry (long saja) jika rute long aktif dan ada regime untuk BTC."""
+    return long_routes_on(fcfg) and bool(fcfg.strategy.get("long_btc_regimes") or [])
+
+
 def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
-                            domf: pd.DataFrame | None, fcfg) -> pd.DataFrame:
+                            domf: pd.DataFrame | None, fcfg, symbol: str | None = None) -> pd.DataFrame:
     s = fcfg.strategy
     out = df.copy()
     c, o, h, l, v = df["close"], df["open"], df["high"], df["low"], df["volume"]
@@ -172,6 +196,36 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
         neu_brk_l = pd.Series(False, index=out.index)
         neu_pb_s = pd.Series(False, index=out.index)
 
+    # ---- RUTE LONG per regime dominance (menggantikan long lama jika long_routes_enabled) ----
+    # Sengaja memakai syarat tetap (EMA200, daftar regime): tier slot sepi yang melonggarkan RSI/skor regime/
+    # EMA200 tidak mengubah sinyal ini, jadi slot sepi tidak pernah membuat long "hampir lolos".
+    is_btc = is_btc_symbol(symbol)
+    out["route_btc"] = is_btc
+    route_l = pd.Series(False, index=out.index)
+    route_name = ""
+    if long_routes_on(fcfg):
+        if has_dom:
+            l_base = ((c > out["ema200"]) & out["trend_4h_up"] & out["btc_up"] & out["btc_4h_up"]
+                      & valid & ~out["dom_block"])
+            if is_btc:
+                n_dc = int(s.get("long_btc_donchian", 55))
+                trig = (c > h.shift(1).rolling(n_dc).max()) & (out["adx"] >= float(s.get("long_btc_adx_min", 20)))
+                regs = list(s.get("long_btc_regimes") or [])
+                route_name = f"btc_donchian{n_dc}"
+            else:
+                rs_ok = out["rs_up"] if bool(s.get("long_alt_breakout_require_rs", False)) else True
+                trig = ((c > out["prior_high"]) & (out["vol_ratio"] > float(s.get("breakout_min_vol", 1.8)))
+                        & (out["adx"] >= float(s.get("breakout_adx_min", 22))) & (out["pdi"] > out["mdi"])
+                        & (out["rsi14"] < float(s.get("breakout_rsi14_max", 72))) & rs_ok)
+                regs = list(s.get("long_alt_regimes") or [])
+                route_name = f"alt_breakout{brk_lb}"
+            route_l = (trig & l_base & out["regime"].isin(regs)).fillna(False).astype(bool)
+        main_l = route_l
+        neu_l = pd.Series(False, index=out.index)
+    if is_btc:   # BTC tidak pernah di-short (riset 2026-12: semua strategi short BTC rugi)
+        main_s = pd.Series(False, index=out.index)
+        neu_s = pd.Series(False, index=out.index)
+
     out["is_neutral_sig"] = ((~(main_l | main_s)) & (neu_l | neu_s)).astype(bool)
     out["long_sig"] = (main_l | neu_l).astype(bool)
     out["short_sig"] = (main_s | neu_s).astype(bool)
@@ -264,6 +318,8 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
         + (-out["regime_score"])
         + 2 * out["usdt_spike"].astype(int)
     )
+    if is_btc:
+        out["short_score"] = 0   # BTC tidak pernah di-short: jangan ikut ranking/skor arah short
     out["signal_side"] = np.select([out["long_sig"], out["short_sig"]], ["long", "short"], "")
     out["signal_score"] = np.where(
         out["long_sig"], out["long_score"],
@@ -291,6 +347,8 @@ def compute_futures_signals(df: pd.DataFrame, btc: pd.DataFrame | None,
         ],
         "",
     )
+    if route_name:
+        out.loc[route_l.to_numpy(bool), "trigger"] = route_name
     # sinyal yang dibatalkan filter: kosongkan trigger agar scan/dashboard menampilkan alasan dilewati
     out.loc[out["wick_block"] | out["uwick_block"] | out["sr_block"] | out["res_block"], "trigger"] = ""
     return out
@@ -327,6 +385,28 @@ def explain_futures(row, fcfg) -> str:
     can_s = reg <= s_max or bool(row.get("usdt_spike", False))
     req_btc = bool(s.get("require_btc_align", True))
     req_ema = bool(s.get("require_ema200", True))
+
+    if long_routes_on(fcfg):
+        regime = str(row.get("regime", "N/A"))
+        if bool(row.get("route_btc", False)):
+            regs = list(s.get("long_btc_regimes") or [])
+            target = "BTC"
+            wait = f"tunggu tembus high {int(s.get('long_btc_donchian', 55))} bar + ADX>={int(s.get('long_btc_adx_min', 20))}"
+            can_s = False   # BTC tidak pernah di-short
+        else:
+            regs = list(s.get("long_alt_regimes") or [])
+            target = "alt"
+            wait = f"tunggu Breakout{int(s.get('breakout_lookback', 20))} (vol>{float(s.get('breakout_min_vol', 1.8)):g}x)"
+        route_ok = regime in regs and not bool(row["dom_block"])
+        if route_ok:
+            if not (bool(row["btc_up"]) and bool(row["btc_4h_up"])):
+                return btc_wait_reason(row, "up")
+            if not bool(row["trend_4h_up"]) or float(row["close"]) <= float(row["ema200"]):
+                return "tren koin belum naik"
+            return wait
+        if not can_s:
+            return f"long {target} hanya saat {'/'.join(regs) or '-'} (kini {regime})"
+        can_l = False
 
     if not can_l and not can_s:
         if bool(s.get("neutral_enabled", False)) and not bool(row["dom_block"]) and not bool(row.get("usdt_spike", False)):

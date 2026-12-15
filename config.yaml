@@ -204,6 +204,15 @@ futures:
     breakout_rsi14_max: 72    # hindari kejar LONG jika RSI(14) >= 72 (SHORT: <= 28)
     long_min_regime_score: 1  # LONG hanya saat pasar Risk-On / bullish dominance
     short_max_regime_score: -1 # SHORT hanya saat pasar Risk-Off / bearish dominance (atau USDT.D spike)
+    # RUTE LONG per regime dominance (riset 4 tahun 2022-12..2026-12). true = menggantikan long lama
+    # (RSI(2) dip, breakout semua regime Risk-On, long NEUTRAL). Short altcoin tidak berubah. BTC tidak pernah short.
+    long_routes_enabled: true
+    long_btc_regimes: [BTC_LED]   # USDT.D turun + BTC.D naik -> uang masuk ke BTC: long BTC (47 trade, +6.0R, PF 1.26)
+    long_btc_donchian: 55         # trigger long BTC: close > high tertinggi 55 bar sebelumnya
+    long_btc_adx_min: 20          # + ADX >= 20
+    long_alt_regimes: [ALTSEASON] # USDT.D turun + BTC.D turun -> long altcoin Breakout20 (107 trade, +8.6R, PF 1.12)
+                                  # ALT_ROTATE ditolak (-2.5R). Kosongkan [] = tanpa long altcoin
+    long_alt_breakout_require_rs: false  # breakout alt tanpa syarat kuat vs BTC (rs_up)
     require_ema200: true
     require_btc_align: true   # wajib searah tren BTC (1H EMA50 & 4H EMA21)
     min_vol_ratio: 0.5
