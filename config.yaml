@@ -285,8 +285,9 @@ futures:
     size_mult: 0.5            # ukuran 0.5x trade normal (margin min tetap min_margin_usdt)
     slots: 1                  # slot terpisah dari max_open_positions (maks 2 normal + 1 hari sepi)
   daily_long:                 # LONG HARIAN ikut tren (lihat bot/futures_daily.py). Matikan: enabled: false
-    enabled: false            # MATI. Uji 4 thn (2022-12..2026-12, mesin bot, risiko 1%): bot +196% -> +231%, DD -36.5% -> -40.3%;
-                              # 2023 -11.2% -> +3.6%, 2025 -5.5% -> -13.2%. Untung long harian hampir semua dari 1 trade (SOL 2023-24).
+    enabled: true             # AKTIF atas keputusan user (2026-12-16). Uji 4 thn (2022-12..2026-12, mesin bot, risiko 1%):
+                              # bot +196% -> +231%, DD -36.5% -> -40.3%; 2023 -11.2% -> +3.6%, 2025 -5.5% -> -13.2%.
+                              # Untung long harian hampir semua dari 1 trade (SOL 2023-24).
     breakout_days: 20         # entry: close harian > harga tertinggi 20 hari sebelumnya ...
     sma_days: 50              # ... dan close > rata-rata 50 hari (koin = BTC + 30 altcoin universe)
     btc_sma_days: 100         # gerbang pasar: hanya saat close harian BTC > rata-rata 100 hari
