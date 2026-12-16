@@ -24,6 +24,7 @@ from .futures_risk import (
 )
 from .futures_strategy import BTC_SWAP, btc_long_route_on, compute_futures_signals, is_btc_symbol
 from . import futures_drought as fd
+from . import futures_daily as fdl
 
 log = logging.getLogger(__name__)
 WARMUP = 210   # butuh minimal 200 bar untuk EMA200
@@ -52,17 +53,31 @@ def load_futures_data(cfg, symbols: list[str], days: int):
     return btc, data, dom
 
 
-def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbose: bool = True):
+def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbose: bool = True,
+                         daily_prehist: dict | None = None):
+    """daily_prehist: {simbol: candle harian lama} untuk pemanasan indikator long harian (opsional)."""
     fcfg = cfg.futures
     domf = dominance_features(dom, cfg) if (use_dominance and len(dom) > 60) else None
-    if btc_long_route_on(fcfg) and BTC_SWAP not in data and btc is not None and len(btc):
-        data = {**data, BTC_SWAP: btc}   # rute long BTC: BTC ikut diperdagangkan (sama dengan bot live)
+    dcfg = fdl.daily_cfg(fcfg)        # long harian (None = mati)
+    if (btc_long_route_on(fcfg) or dcfg) and BTC_SWAP not in data and btc is not None and len(btc):
+        data = {**data, BTC_SWAP: btc}   # rute long BTC / long harian: BTC ikut diperdagangkan (sama dgn bot live)
     sig = {s: compute_futures_signals(df, btc, domf, fcfg, symbol=s) for s, df in data.items()}
     # Slot "hari sepi": sinyal hampir-lolos per tier (aturan sama, syarat dilonggarkan)
     dc = fd.drought_cfg(fcfg)
     nm_sig = ([{s: compute_futures_signals(df, btc, domf, fd.relaxed_fcfg(fcfg, ov), symbol=s)
                 for s, df in data.items()}
                for _, ov in fd.TIERS] if dc else [])
+    # Long harian: sinyal per candle harian UTC, diberi label candle 1H terakhir hari itu (23:00 UTC) ->
+    # saat candle itu tutup, candle harian juga tutup (bot live: scan 00:00 UTC = 07:00 WIB).
+    dsig = {}
+    if dcfg:
+        pre = daily_prehist or {}
+        btc_d = fdl.to_daily(btc, pre.get(BTC_SWAP))
+        for s_, df_ in data.items():
+            x = fdl.daily_signals(fdl.to_daily(df_, pre.get(s_)), btc_d, dcfg)
+            x.index = x.index + pd.Timedelta(hours=23)
+            dsig[s_] = x
+    dpar = fdl.daily_params(fcfg)
     last_entry_wib = None
     timeline = sorted(set().union(*[d.index[WARMUP:] for d in sig.values()]))
 
@@ -105,7 +120,7 @@ def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbos
                 "bars": p.bars_held, "reason": reason, "regime": p.regime,
                 "entry_score": p.entry_score, "trigger": p.trigger,
                 "leverage": p.leverage, "fees": p.fees_paid,
-                "kind": fd.NEAR if fd.is_near(p) else "strict",
+                "kind": fd.NEAR if fd.is_near(p) else (fdl.DAILY if fdl.is_daily(p) else "strict"),
             })
             del positions[p.symbol]
             cooldown[p.symbol] = t + pd.Timedelta(hours=int(rk.cooldown_bars))
@@ -143,6 +158,9 @@ def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbos
                 res = on_futures_candle_close(p, row, fcfg)
                 if res:
                     close_pos(p, float(row["close"]), t, res[1], 1.0)
+            if sym in positions and fdl.is_daily(p) and sym in dsig and t in dsig[sym].index:
+                dr = dsig[sym].loc[t]         # candle harian baru tutup -> SL long harian ikut naik
+                fdl.on_daily_close(p, float(dr["close"]), float(dr["atr"]), dpar)
 
         # ---- hitung equity ----
         for sym, d in sig.items():
@@ -162,10 +180,16 @@ def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbos
         mp = int(rk.max_open_positions)
         drought = fd.in_drought(t, last_entry_wib, dc)
         n_near = sum(1 for p in positions.values() if fd.is_near(p))
-        if len(positions) - n_near >= mp and not (drought and n_near < dc["slots"]):
+        n_daily = sum(1 for p in positions.values() if fdl.is_daily(p))
+        # slot sinyal 1H (max_open_positions), slot hari sepi dan slot long harian dihitung terpisah
+        strict_full = len(positions) - n_near - n_daily >= mp and not (drought and n_near < dc["slots"])
+        daily_due = bool(dcfg) and t.hour == 23 and n_daily < dcfg["max_positions"]
+        if strict_full and not daily_due:
             continue
         cands = []
         for sym, d in sig.items():
+            if strict_full:
+                break
             if sym in positions or t not in d.index or (sym in cooldown and t < cooldown[sym]):
                 continue
             row = d.loc[t]
@@ -181,7 +205,8 @@ def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbos
 
         for score, _, side, sym, row, near in cands:
             n_near = sum(1 for p in positions.values() if fd.is_near(p))
-            if (near and n_near >= dc["slots"]) or (not near and len(positions) - n_near >= mp):
+            n_daily = sum(1 for p in positions.values() if fdl.is_daily(p))
+            if (near and n_near >= dc["slots"]) or (not near and len(positions) - n_near - n_daily >= mp):
                 continue
             entry = float(row["close"]) * (1.0 + slip if side == "long" else 1.0 - slip)
             plan = plan_futures_entry(side, entry, float(row["atr"]), equity, cash, entry_fcfg_for(row, fcfg, side))
@@ -207,6 +232,39 @@ def run_futures_backtest(cfg, btc, data, dom, use_dominance: bool = True, verbos
                 positions[sym].notes = [fd.NEAR]
                 positions[sym].trigger = "near:" + str(row["trigger"])
             last_entry_wib = str(fd.wib_date(t))
+
+        # ---- entry long harian (sekali sehari saat candle harian tutup; slot terpisah) ----
+        if daily_due:
+            drows = {sym: x.loc[t] for sym, x in dsig.items()
+                     if sym not in positions and t in x.index and t in sig[sym].index
+                     and not (sym in cooldown and t < cooldown[sym])}
+            for score, sym, dr, dside in fdl.rank_candidates(drows, with_side=True):
+                if sum(1 for p in positions.values() if fdl.is_daily(p)) >= dcfg["max_positions"]:
+                    break
+                if sym in positions:
+                    continue
+                row = sig[sym].loc[t]
+                entry = float(row["close"]) * (1.0 + slip if dside == "long" else 1.0 - slip)
+                plan = fdl.plan_daily_entry(entry, float(dr["atr"]), equity, cash, fcfg, dcfg, side=dside)
+                if not plan:
+                    continue
+                entry_fee = plan["notional"] * fee
+                if cash < plan["margin"] + entry_fee:
+                    continue
+                cash -= (plan["margin"] + entry_fee)
+                qty = plan["notional"] / entry
+                p = FuturesPosition(
+                    symbol=sym, side=dside, entry_time=str(t), entry_price=entry,
+                    contracts=qty, initial_contracts=qty, ct_val=1.0,
+                    leverage=plan["leverage"], margin=plan["margin"], initial_margin=plan["margin"],
+                    notional=plan["notional"], stop=plan["stop"], r=plan["r"],
+                    tp1=0.0, tp2=None, extreme_close=float(row["close"]),
+                    realized_pnl=-entry_fee, fees_paid=entry_fee,
+                    entry_score=int(round(score)), regime=str(row["regime"]),
+                    trigger=fdl.TRIGGER if dside == "long" else fdl.TRIGGER_SHORT,
+                )
+                fdl.mark_daily(p)
+                positions[sym] = p
 
     for sym in list(positions):
         close_pos(positions[sym], last_close[sym], timeline[-1], "end_of_test", 1.0)

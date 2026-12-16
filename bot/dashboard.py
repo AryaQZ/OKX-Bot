@@ -126,6 +126,7 @@ def build_state(cfg, store: Store, prices: _Prices) -> dict:
 
 def build_futures_state(cfg, store: Store, prices: _Prices) -> dict:
     from .futures_risk import futures_pnl_at, futures_unrealized_pnl
+    from .futures_daily import is_daily
     fcfg = cfg.futures
     now = time.time()
     pos = store.positions()
@@ -150,9 +151,10 @@ def build_futures_state(cfg, store: Store, prices: _Prices) -> dict:
             "r_now": pnl / (p.initial_qty * p.r) if p.r else 0.0,
             "stop": p.stop, "stop_dist_pct": sgn_dir * (p.stop / last - 1) * 100.0,
             "tp1": p.tp1, "tp2": p.tp2, "tp1_done": p.tp1_done, "tight": False,
+            "daily": is_daily(p),     # long harian: tanpa TP, SL ikut naik tiap hari
             "bars": p.bars_held, "regime": p.regime, "trigger": p.trigger, "score": p.entry_score,
             "r": p.r, "pnl_sl": futures_pnl_at(p, p.stop, fcfg),
-            "pnl_tp1": futures_pnl_at(p, p.tp1, fcfg),
+            "pnl_tp1": 0.0 if is_daily(p) else futures_pnl_at(p, p.tp1, fcfg),
         })
 
     summ = store.trade_summary()

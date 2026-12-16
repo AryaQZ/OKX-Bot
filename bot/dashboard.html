@@ -352,8 +352,8 @@ function positions(){
     return pcard({name:esc(p.symbol.split("/")[0]), sgn:sgnDir, sideTag, entry:p.entry_price, last:p.last, stop:p.stop,
       tp:p.tp1, tpDone:p.tp1_done, pnl:p.pnl, pct:p.pnl_pct, r:p.r_now, pnl_sl:p.pnl_sl, trigger:p.trigger, bars:p.bars,
       entry_time:p.entry_time, close:`closePos('${esc(p.symbol)}')`, sizeTxt,
-      extraTag: slTag + (p.tight ? ' <span class="tag a">trailing rapat</span>' : p.tp1_done ? ' <span class="tag g">TP1 terisi · trailing</span>' : ""),
-      rightTxt: p.tp1_done ? `stop sudah breakeven · TP2 ${p.tp2?px(p.tp2):"trailing"}` : `TP1 <b>${px(p.tp1)}</b> (${sgn(sgnDir*(p.tp1/p.last-1)*100,1,"%")}) → <b class="pos">${sgn(p.pnl_tp1)}</b>`,
+      extraTag: slTag + (p.daily ? ' <span class="tag g">LONG HARIAN</span>' : p.tight ? ' <span class="tag a">trailing rapat</span>' : p.tp1_done ? ' <span class="tag g">TP1 terisi · trailing</span>' : ""),
+      rightTxt: p.daily ? `tanpa TP · SL ikut naik tiap hari` : p.tp1_done ? `stop sudah breakeven · TP2 ${p.tp2?px(p.tp2):"trailing"}` : `TP1 <b>${px(p.tp1)}</b> (${sgn(sgnDir*(p.tp1/p.last-1)*100,1,"%")}) → <b class="pos">${sgn(p.pnl_tp1)}</b>`,
     });
   }).join("");
 }

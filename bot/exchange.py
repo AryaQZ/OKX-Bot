@@ -13,7 +13,7 @@ import pandas as pd
 from .config import DATA_DIR, env, okx_proxy_opts
 
 log = logging.getLogger(__name__)
-TF_MS = {"1h": 3_600_000, "4h": 14_400_000, "15m": 900_000}
+TF_MS = {"1h": 3_600_000, "4h": 14_400_000, "15m": 900_000, "1d": 86_400_000}
 LEVERAGED = re.compile(r"(\d+[LS]|UP|DOWN|BULL|BEAR)$")
 STABLE_NAME = re.compile(r"USD|EUR")          # USDC, USDG, USD1, RLUSD, PYUSD, USDS, EURC, ...
 

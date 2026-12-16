@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 
+from .futures_daily import is_daily
+
 
 @dataclass
 class FuturesPosition:
@@ -183,6 +185,10 @@ def on_futures_candle_close(pos: FuturesPosition, row, fcfg) -> tuple[str, str] 
     rk = fcfg.risk
     close, atr = float(row["close"]), float(row["atr"])
     pos.bars_held += 1
+    if is_daily(pos):
+        # long harian: SL hanya digeser sekali sehari oleh futures_daily.on_daily_close (ATR harian),
+        # tanpa pelindung SL, trailing 1H maupun time stop.
+        return None
     trail_mult = float(rk.trail_atr_mult)
     prot_at = float(rk.get("sl_protect_at_r") or 0.0)
     prot_to = float(rk.get("sl_protect_to_r", -0.3))

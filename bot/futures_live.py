@@ -36,6 +36,7 @@ from .futures_risk import (
 from .futures_strategy import (BTC_SWAP, btc_long_route_on, btc_wait_reason, compute_futures_signals,
                                explain_futures, is_btc_symbol, long_routes_on)
 from . import futures_drought as fd
+from . import futures_daily as fdl
 from .news_filter import NewsFilter, fmt_wib
 from .notifier import Notifier
 from .state import Store
@@ -218,12 +219,21 @@ class FuturesBot:
             f"Risk-Off → {console.c('SHORT', 'r', 'b')} (RSI>{int(st.rsi_short)} turun{short_brk_txt})",
             f" Exit cepat : {console.c('2-OCO (SL+TP1 & SL+TP2) real-time server OKX', 'c')} (0 dtk, tangkap wick) · "
             f"backup {self.cfg.loop.monitor_seconds} dtk · Trail {rk.trail_atr_mult} ATR/1H",
+            self._banner_daily_line(),
             (f" Dashboard  : " + console.c(f"http://127.0.0.1:{d.get('port', 8788)}", "c"))
             if d.get("enabled", True) else " Dashboard  : nonaktif",
             " " + console.c("UANG ASLI · FUTURES ISOLATED", "r", "b") + f" · posMode: {self.broker.pos_mode}",
             console.c("═" * console.W, "d"),
         ]
         console.out.info("\n".join(lines))
+
+    def _banner_daily_line(self) -> str:
+        dc = fdl.daily_cfg(self.fcfg)
+        if not dc:
+            return " Long harian: nonaktif"
+        return (f" Long harian: AKTIF · tembus tertinggi {dc['breakout_days']} hari (BTC > rata-rata "
+                f"{dc['btc_sma_days']} hari) · risiko {dc['risk_pct']:g}%/trade · maks {dc['max_positions']} posisi · "
+                f"tanpa TP, SL ikut naik")
 
     def _banner_sizing_line(self, rk) -> str:
         """Baris porsi di banner: risiko & margin maks dasar, lalu pengali per kondisi (regime_size_mult)."""
@@ -536,10 +546,13 @@ class FuturesBot:
             sgn = 1.0 if p.side == "long" else -1.0
             move = (px / p.entry_price - 1.0) * 100.0 * sgn          # gerak harga searah posisi
             d_sl = (p.stop / px - 1.0) * 100.0 * sgn                 # jarak ke SL (negatif = rugi)
-            tgt = (f"TP2 {console.px(p.tp2)} ({(p.tp2 / px - 1.0) * 100.0 * sgn:+.1f}%)" if p.tp1_done and p.tp2
+            daily = fdl.is_daily(p)
+            tgt = ("tanpa TP (SL ikut naik)" if daily
+                   else f"TP2 {console.px(p.tp2)} ({(p.tp2 / px - 1.0) * 100.0 * sgn:+.1f}%)" if p.tp1_done and p.tp2
                    else f"TP1 {console.px(p.tp1)} ({(p.tp1 / px - 1.0) * 100.0 * sgn:+.1f}%)")
             lines.append(
-                f"• {p.side.upper()} {console.base(sym)}{' 🌙' if fd.is_near(p) else ''}{' TP1✓' if p.tp1_done else ''}\n"
+                f"• {p.side.upper()} {console.base(sym)}{' 🌙' if fd.is_near(p) else ''}"
+                f"{' 📈harian' if daily else ' TP1✓' if p.tp1_done else ''}\n"
                 f"  {console.px(p.entry_price)} → {console.px(px)} ({move:+.2f}%)\n"
                 f"  PnL {pnl:+.2f} USDT ({pct:+.1f}% margin)\n"
                 f"  SL {console.px(p.stop)} ({d_sl:+.1f}%) | {tgt}"
@@ -651,6 +664,8 @@ class FuturesBot:
                                str(info.get("trigger", "")), margin=float(ep.get("margin") or 0.0))
         if info.get("near"):
             p.notes = [fd.NEAR]
+        if info.get("daily"):
+            fdl.mark_daily(p)       # long harian: hanya SL di server, tanpa TP
         self.positions[sym] = p
         self.store.save_position(p)
         ts = pd.Timestamp(float(info.get("ts") or time.time()), unit="s", tz="UTC")
@@ -660,7 +675,8 @@ class FuturesBot:
                   sym, p.side.upper(), p.contracts, avg)
         self._safe_ensure_bracket(p)
         self.notify.send(f"⚠ {sym}: OPEN {p.side.upper()} terisi saat koneksi bermasalah -> diambil alih bot\n"
-                         f"harga {avg:.6g} | SL {p.stop:.6g} | TP1 {p.tp1:.6g} "
+                         f"harga {avg:.6g} | SL {p.stop:.6g} | "
+                         + ("long harian tanpa TP " if fdl.is_daily(p) else f"TP1 {p.tp1:.6g} ") +
                          f"{'(OCO server ✓)' if p.sl_algo_id else '(OCO GAGAL, backup monitor aktif)'}")
 
     def _process_commands(self):
@@ -699,7 +715,7 @@ class FuturesBot:
             raise DataIncomplete(f"candle BTC SWAP {bar:%H:%M} UTC belum tersedia dari OKX")
 
         # rute long BTC aktif -> BTC ikut dipindai (tetap di universe.exclude agar tidak masuk daftar alt)
-        extra = [BTC_SWAP] if btc_long_route_on(fcfg) else []
+        extra = [BTC_SWAP] if (btc_long_route_on(fcfg) or fdl.daily_cfg(fcfg)) else []
         symbols = list(dict.fromkeys(list(self.positions) + self.universe + extra))
         rows, failed, dfs = {}, [], {}
         for sym in symbols:
@@ -759,6 +775,14 @@ class FuturesBot:
         if manage:
             self.store.set("last_managed_bar", str(bar))
 
+        # ---- long harian: scan candle harian (sekali per hari UTC) + SL posisi harian ikut naik ----
+        try:
+            self._daily_step(rows, bar)
+        except (ccxt.NetworkError, DataIncomplete) as e:
+            log.info("Long harian ditunda (%s) -> dicoba lagi di scan berikutnya", str(e)[-200:])
+        except Exception as e:  # noqa: BLE001  (long harian tidak boleh menghentikan scan 1H)
+            log.error("Long harian error: %s\n%s", e, traceback.format_exc())
+
         # ---- snapshot scan untuk dashboard ----
         if rows:
             scan_rows = sorted(
@@ -783,16 +807,20 @@ class FuturesBot:
         # ---- entry baru ----
         self._entry_skip_note, self._last_oi_skips = "", []   # jangan bawa catatan jam sebelumnya
         dom_stale_h = ((bar - domf.index[-1]).total_seconds() / 3600.0) if domf is not None else None
-        if cfg.dominance.enabled and domf is None:
-            log.warning("Data dominance tidak tersedia -> entry Futures dilewati")
-            self._entry_skip_note = "data dominance (USDT.D/BTC.D) tidak tersedia"
-        elif cfg.dominance.enabled and dom_stale_h is not None and dom_stale_h > 2:
-            # TradingView gagal & cache lama dipakai: regime basi -> jangan buka posisi berdasarkan itu
-            log.warning("Data dominance basi (%.0f jam, terakhir %s) -> entry Futures dilewati",
-                        dom_stale_h, domf.index[-1])
-            self._entry_skip_note = f"data dominance basi {dom_stale_h:.0f} jam (TradingView bermasalah)"
-        else:
-            self._entries(rows)
+        gate_eq = self._entry_gate(rows)     # None = entry ditahan (pause / candle basi / batas rugi / berita)
+        if gate_eq is not None:
+            if cfg.dominance.enabled and domf is None:
+                log.warning("Data dominance tidak tersedia -> entry Futures dilewati")
+                self._entry_skip_note = "data dominance (USDT.D/BTC.D) tidak tersedia"
+            elif cfg.dominance.enabled and dom_stale_h is not None and dom_stale_h > 2:
+                # TradingView gagal & cache lama dipakai: regime basi -> jangan buka posisi berdasarkan itu
+                log.warning("Data dominance basi (%.0f jam, terakhir %s) -> entry Futures dilewati",
+                            dom_stale_h, domf.index[-1])
+                self._entry_skip_note = f"data dominance basi {dom_stale_h:.0f} jam (TradingView bermasalah)"
+            else:
+                self._entries(rows, gate_eq)
+            # long harian tidak memakai data dominance -> tetap jalan walau dominance bermasalah
+            self._daily_entries(rows, gate_eq, bar)
 
         cash = self.cash()
         self._heartbeat("analyze", cash=cash)
@@ -853,7 +881,10 @@ class FuturesBot:
 
         # Info Akun & Statistik
         ts = self.store.trade_summary(tz_hours=7)   # "Hari ini" = tanggal WIB (reset 00:00 WIB)
-        lines.append(f"Akun: {eq:,.2f} USDT (cash {cash:,.2f}) | Posisi {len(self.positions)}/{self.fcfg.risk.max_open_positions}")
+        n_dly = sum(1 for p in self.positions.values() if fdl.is_daily(p))
+        dly = fdl.daily_cfg(self.fcfg)
+        lines.append(f"Akun: {eq:,.2f} USDT (cash {cash:,.2f}) | Posisi {len(self.positions) - n_dly}/{self.fcfg.risk.max_open_positions}"
+                     + (f" | Harian {n_dly}/{dly['max_positions']}" if dly else (f" | Harian {n_dly}" if n_dly else "")))
         lines.append(
             f"Stat: Hari ini {ts['today_pnl']:+.2f} | Total {ts['realized_pnl']:+.2f} USDT "
             f"| WR {ts['win_rate']:.1f}% ({ts['trades']} tr)"
@@ -866,7 +897,7 @@ class FuturesBot:
                 px = float(rows[sym]["close"]) if sym in rows else p.entry_price
                 pnl = futures_pnl_at(p, px, self.fcfg)
                 pct = pnl / p.initial_margin * 100.0 if p.initial_margin else 0.0
-                tp1_tag = " TP1✓" if p.tp1_done else ""
+                tp1_tag = " 📈harian" if fdl.is_daily(p) else (" TP1✓" if p.tp1_done else "")
                 lines.append(
                     f"• {p.side.upper()} {console.base(sym)} {console.px(p.entry_price)}→{console.px(px)} "
                     f"| {pnl:+.2f} ({pct:+.1f}%) | SL {console.px(p.stop)}{tp1_tag}"
@@ -879,6 +910,14 @@ class FuturesBot:
         if news_txt:
             lines.append("\n📅 BERITA 24 JAM (no entry di jendela):")
             lines += [f"• {t}" for t in news_txt]
+
+        if dly:
+            ds = self.store.get("daily_scan") or {}
+            if ds:
+                sig_txt = ", ".join(ds.get("signals") or []) or "tidak ada"
+                lines.append(f"📈 Long harian (candle {ds.get('day', '-')}): BTC "
+                             f"{'di atas' if ds.get('btc_ok') else 'DI BAWAH'} rata-rata {dly['btc_sma_days']} hari"
+                             + (f" | sinyal: {sig_txt}" if ds.get("btc_ok") else " -> tidak buka long harian"))
 
         dc = fd.drought_cfg(self.fcfg)
         if dc:
@@ -990,14 +1029,17 @@ class FuturesBot:
                          f"{float(r['rsi']):>5.0f}{float(r['vol_ratio']):>6.1f}x  {st}")
         console.out.info("\n".join(L))
 
-    def _entries(self, rows: dict):
+    def _entry_gate(self, rows: dict) -> float | None:
+        """Syarat umum sebelum membuka posisi baru apa pun (sinyal 1H maupun long harian): tidak di-pause,
+        candle belum basi, batas rugi harian belum tercapai, tidak di jendela berita.
+        Return equity jika entry boleh, None jika ditahan (alasan di self._entry_skip_note)."""
         rk = self.fcfg.risk
         if STOP_FUTURES_FILE.exists():
             log.warning("Entry Futures di-PAUSE (file STOP_FUTURES / tombol dashboard)")
             self._entry_skip_note = "bot di-PAUSE (file STOP_FUTURES / tombol dashboard)"
-            return
+            return None
         if self._stop_reason:
-            return
+            return None
         self._entry_skip_note = ""
         max_delay = float(self.fcfg.strategy.get("max_entry_delay_min", 10) or 0)
         bar_close = self.last_bar_for_print + pd.Timedelta(hours=1)
@@ -1009,7 +1051,7 @@ class FuturesBot:
                         f" | sinyal basi: {', '.join(sigs)}" if sigs else "")
             self._entry_skip_note = (f"candle sudah tutup {late_min:.0f} mnt lalu (> {max_delay:g} mnt)"
                                      + (f", sinyal basi: {', '.join(console.base(s) for s in sigs)}" if sigs else ""))
-            return
+            return None
         prices = {s: float(r["close"]) for s, r in rows.items()}
         eq = self.equity(prices)
         # Hari trading = tanggal WIB (UTC+7), sama dengan statistik "Hari ini" di Telegram
@@ -1022,7 +1064,7 @@ class FuturesBot:
             log.warning("Daily loss limit Futures tercapai (%.2f -> %.2f) -> stop entry hari ini", start, eq)
             self._entry_skip_note = (f"batas rugi harian {float(rk.daily_loss_limit_pct):g}% tercapai "
                                      f"({start:.2f} -> {eq:.2f} USDT), entry lanjut besok 00:00 WIB")
-            return
+            return None
         # Filter berita: jangan buka posisi baru menjelang & sesaat setelah rilis CPI/PPI/FOMC/NFP/dll
         try:
             news_note = self.news.skip_note() if self.news.enabled else ""
@@ -1032,8 +1074,12 @@ class FuturesBot:
         if news_note:
             log.warning("Entry Futures dilewati: %s", news_note)
             self._entry_skip_note = news_note
-            return
+            return None
+        return eq
 
+    def _entries(self, rows: dict, eq: float):
+        """Entry sinyal 1H (short altcoin, rute long, slot hari sepi). `eq` = equity dari _entry_gate."""
+        rk = self.fcfg.risk
         cooldown = self.store.get("cooldown", {})
         now = pd.Timestamp.now(tz="UTC")
         # Slot "hari sepi": belum ada entry di hari WIB ini & sudah lewat jam cut -> 1 trade hampir-lolos 0.5x
@@ -1082,7 +1128,8 @@ class FuturesBot:
             # Slot normal (max_open_positions) & slot hari sepi dihitung terpisah.
             pend = {s: v for s, v in (self.store.get("pending_opens", {}) or {}).items() if s not in self.positions}
             n_near = self._n_near_slots()
-            n_strict = len(self.positions) + len(pend) - n_near
+            # slot long harian (posisi & OPEN harian yang belum terkonfirmasi) tidak memakai max_open_positions
+            n_strict = len(self.positions) + len(pend) - n_near - self._n_daily_slots()
             if near and n_near >= dc["slots"]:
                 continue
             if not near and n_strict >= int(rk.max_open_positions):
@@ -1170,6 +1217,188 @@ class FuturesBot:
                 + f"\nharga {avg:.6g} | margin {p.margin:.2f} USDT\n"
                 f"SL {p.stop:.6g} | TP1 {p.tp1:.6g} | TP2 {(p.tp2 or 0):.6g}"
                 + ("" if p.sl_algo_id else "\n⚠ OCO server GAGAL dipasang, backup monitor aktif")
+            )
+
+    # ------------------------------------------------------------------
+    # LONG HARIAN (bot/futures_daily.py): scan candle harian sekali sehari, SL ikut naik, slot terpisah
+    def _n_daily_slots(self) -> int:
+        """Slot long harian yang terpakai: posisi bertanda daily + OPEN harian yang belum terkonfirmasi."""
+        pend = self.store.get("pending_opens", {}) or {}
+        return (sum(1 for p in self.positions.values() if fdl.is_daily(p))
+                + sum(1 for s, v in pend.items() if s not in self.positions and v.get("daily")))
+
+    def _daily_fetch(self, day: pd.Timestamp, dpar: dict, only_positions: bool) -> dict | None:
+        """Ambil candle harian UTC sampai `day` dan hitung sinyal long harian tiap koin.
+        Return {"day", "rows": {simbol: baris sinyal hari itu}, "complete"} atau None jika candle harian
+        BTC untuk `day` belum tersedia."""
+        n = fdl.bars_needed(dpar)
+        btc_d = self.md.ohlcv(BTC_SWAP, "1d", n)
+        btc_d = btc_d[btc_d.index <= day]
+        if not len(btc_d) or btc_d.index[-1] != day:
+            log.info("Long harian: candle harian BTC %s belum tersedia dari OKX", f"{day:%Y-%m-%d}")
+            return None
+        held = [s for s, p in self.positions.items() if fdl.is_daily(p)]
+        syms = held if only_positions else list(dict.fromkeys(held + self.universe + [BTC_SWAP]))
+        rows, failed = {}, []
+        for sym in syms:
+            try:
+                dd = btc_d if sym == BTC_SWAP else self.md.ohlcv(sym, "1d", n)
+                dd = dd[dd.index <= day]
+                if not len(dd) or dd.index[-1] != day:
+                    failed.append(sym)
+                    continue
+                rows[sym] = fdl.daily_signals(dd, btc_d, dpar).iloc[-1]
+            except ccxt.NetworkError as e:
+                failed.append(sym)
+                log.info("%s: candle harian gagal (koneksi): %s", sym, e)
+            except Exception as e:  # noqa: BLE001
+                failed.append(sym)
+                log.warning("%s: gagal hitung sinyal harian: %s", sym, e)
+        if failed:
+            log.warning("Long harian: candle harian %s belum lengkap untuk %s", f"{day:%Y-%m-%d}",
+                        ", ".join(console.base(x) for x in failed))
+        sigs = [console.base(sym) for _, sym, _ in fdl.rank_candidates(rows)]
+        btc_ok = bool(next(iter(rows.values()))["btc_ok"]) if rows else False
+        self.store.set("daily_scan", {"day": f"{day:%Y-%m-%d}", "ts": time.time(), "n": len(rows),
+                                      "btc_ok": btc_ok, "signals": sigs})
+        log.info("LONG HARIAN | candle %s | BTC di atas rata-rata %d hari: %s | sinyal: %s",
+                 f"{day:%Y-%m-%d}", dpar["btc_sma_days"], "YA" if btc_ok else "TIDAK", ", ".join(sigs) or "-")
+        # posisi harian yang datanya gagal -> scan diulang di jam berikutnya agar SL-nya tetap diperbarui
+        return {"day": day, "rows": rows, "complete": not any(x in held for x in failed)}
+
+    def _daily_step(self, rows: dict, bar: pd.Timestamp) -> None:
+        """Sekali per hari UTC (setelah candle harian tutup): hitung sinyal harian & naikkan SL posisi harian.
+        Posisi harian yang masih terbuka tetap dikelola walau fitur dimatikan di config."""
+        dc = fdl.daily_cfg(self.fcfg)
+        held = [s for s, p in self.positions.items() if fdl.is_daily(p)]
+        if not dc and not held:
+            return
+        dpar = fdl.daily_params(self.fcfg)
+        day = fdl.last_closed_day(bar)
+        scan = getattr(self, "_daily_scan", None)
+        if not scan or scan["day"] != day or not scan["complete"]:
+            scan = self._daily_fetch(day, dpar, only_positions=dc is None)
+            if scan is None:
+                return
+            self._daily_scan = scan
+        managed = self.store.get("daily_managed", {}) or {}
+        for sym in held:
+            p = self.positions.get(sym)
+            if p is None or managed.get(sym) == str(day):
+                continue
+            entry_ts = pd.Timestamp(p.entry_time)
+            entry_ts = entry_ts.tz_localize("UTC") if entry_ts.tzinfo is None else entry_ts
+            if entry_ts >= day + fdl.DAY:
+                managed[sym] = str(day)      # dibuka setelah candle harian ini tutup -> mulai dihitung besok
+                continue
+            r = scan["rows"].get(sym)
+            if r is None:
+                continue
+            old_stop = p.stop
+            fdl.on_daily_close(p, float(r["close"]), float(r["atr"]), dpar)
+            managed[sym] = str(day)
+            if abs(p.stop - old_stop) / max(old_stop, 1e-12) > 1e-4:
+                cur = float(rows[sym]["close"]) if sym in rows else None
+                self._move_sl_on_exchange(p, current_px=cur)
+                console.event("SL", sym, f"SL long harian naik {console.px(old_stop)} → {console.px(p.stop)}")
+            else:
+                self.store.save_position(p)
+        self.store.set("daily_managed", {s: d for s, d in managed.items() if s in self.positions})
+
+    def _daily_entries(self, rows: dict, eq: float, bar: pd.Timestamp) -> None:
+        """Buka long harian (slot terpisah) untuk kandidat hari ini, maksimal `entry_window_hours` jam
+        setelah candle harian tutup. Dipanggil hanya jika _entry_gate mengizinkan."""
+        dc = fdl.daily_cfg(self.fcfg)
+        scan = getattr(self, "_daily_scan", None)
+        if not dc or not scan:
+            return
+        day = fdl.last_closed_day(bar)
+        if scan["day"] != day:
+            return
+        hours_late = ((bar + pd.Timedelta(hours=1)) - (day + fdl.DAY)).total_seconds() / 3600.0
+        if hours_late > dc["entry_window_hours"] or self._n_daily_slots() >= dc["max_positions"]:
+            return
+        cooldown = self.store.get("cooldown", {})
+        now = pd.Timestamp.now(tz="UTC")
+        pend0 = self.store.get("pending_opens", {}) or {}
+        ok_rows = {}
+        for sym, r in scan["rows"].items():
+            if sym in self.positions or sym in pend0 or sym not in rows:
+                continue
+            if not (self.md.allowed(sym) if is_btc_symbol(sym) else self.md.allowed(sym, self.cfg)):
+                continue
+            if pd.Timestamp(cooldown.get(sym, "1970-01-01T00:00:00Z")) > now:
+                continue
+            ok_rows[sym] = r
+        cands = fdl.rank_candidates(ok_rows)
+        if not cands:
+            return
+        try:
+            live_any = {s for (s, _side) in self.broker.exchange_positions(any_margin=True)}
+        except Exception as e:  # noqa: BLE001
+            log.warning("Cek posisi OKX sebelum entry long harian gagal (%s) -> ditunda", e)
+            return
+        for score, sym, dr in cands:
+            if self._stop_reason or self._n_daily_slots() >= dc["max_positions"]:
+                break
+            if sym in live_any:
+                console.event("SKIP", sym, "LONG harian dilewati: ada posisi lain di simbol ini")
+                continue
+            cash = self.cash()
+            price = float(rows[sym]["close"])
+            plan = fdl.plan_daily_entry(price, float(dr["atr"]), eq, cash, self.fcfg, dc)
+            if not plan:
+                log.info("%s: sinyal LONG harian tapi margin tidak layak (cash=%.2f)", sym, cash)
+                continue
+            regime = str(rows[sym]["regime"])
+            pend = self.store.get("pending_opens", {}) or {}
+            pend[sym] = {"side": "long", "ts": time.time(), "r": plan["r"], "price": price,
+                         "score": int(round(score)), "regime": regime, "trigger": fdl.TRIGGER,
+                         "lev": plan["leverage"], "near": False, "daily": True}
+            self.store.set("pending_opens", pend)
+            try:
+                filled_ct, ct_val, avg, fee_cost, lev = self.broker.open_position(
+                    sym, "long", plan["notional"], price, plan["leverage"]
+                )
+            except ccxt.NetworkError as e:
+                log.error("%s: OPEN LONG harian hasilnya tidak diketahui (jaringan): %s -> dicek ulang di monitor",
+                          sym, e)
+                console.event("GAGAL", sym, "OPEN LONG harian belum terkonfirmasi (jaringan) -> dicek ulang")
+                continue
+            except Exception as e:  # noqa: BLE001
+                log.error("%s: OPEN LONG harian gagal: %s", sym, e)
+                console.event("GAGAL", sym, f"OPEN LONG harian gagal: {e}")
+                if (isinstance(e, (ValueError, ccxt.InvalidOrder, ccxt.InsufficientFunds))
+                        and not isinstance(e, ccxt.OrderNotFound)):
+                    self._clear_pending(sym)
+                continue
+            if filled_ct <= 0:
+                self._clear_pending(sym)
+                continue
+
+            # SIMPAN POSISI DULU ke DB segera setelah fill (anti orphan jika order SL error)
+            p = self._new_position(sym, "long", filled_ct, ct_val, avg, lev, plan["r"], fee_cost,
+                                   int(round(score)), regime, fdl.TRIGGER)
+            fdl.mark_daily(p)
+            self.positions[sym] = p
+            self.store.save_position(p)
+            self._clear_pending(sym)
+            try:
+                self._ensure_bracket(p)      # tp1_done & tanpa TP2 -> 1 order SL (conditional) di server OKX
+            except Exception as e:  # noqa: BLE001
+                log.error("%s: pasang SL server gagal (akan dicoba ulang otomatis di monitor): %s", sym, e)
+            sl_pct = (p.stop / avg - 1.0) * 100.0
+            console.event(
+                "BUY", sym,
+                f"OPEN LONG HARIAN {lev:.0f}x @ {console.px(avg)} · margin {p.margin:.2f} USDT "
+                f"(notional {p.notional:.2f}) · SL {console.px(p.stop)} ({sl_pct:+.1f}%) · tanpa TP "
+                f"{'[SL OKX ✓]' if p.sl_algo_id else '[backup monitor]'}",
+            )
+            self.notify.send(
+                f"FUTURES LONG HARIAN {sym} ({lev:.0f}x)\n"
+                f"harga {avg:.6g} | margin {p.margin:.2f} USDT (nilai posisi {p.notional:.2f})\n"
+                f"SL {p.stop:.6g} ({sl_pct:+.1f}%) | tanpa TP, SL ikut naik tiap hari"
+                + ("" if p.sl_algo_id else "\n⚠ SL server GAGAL dipasang, backup monitor aktif")
             )
 
     def _n_near_slots(self) -> int:
