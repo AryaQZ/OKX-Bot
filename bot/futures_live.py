@@ -36,6 +36,7 @@ from .futures_risk import (
 from .futures_strategy import (BTC_SWAP, btc_long_route_on, btc_wait_reason, compute_futures_signals,
                                explain_futures, is_btc_symbol, long_routes_on)
 from . import futures_drought as fd
+from .news_filter import NewsFilter, fmt_wib
 from .notifier import Notifier
 from .state import Store
 
@@ -70,6 +71,7 @@ class FuturesBot:
         self.broker = OkxFuturesBroker(cfg, require_futures_acct=True)
         self.dom = DominanceFeed(cfg)
         self.notify = Notifier(cfg)
+        self.news = NewsFilter(self.fcfg)   # jeda entry di sekitar rilis berita ekonomi AS
         self.positions, closed_offline = self.broker.reconcile(self.store.positions())
         for p_closed in closed_offline:
             self._record_external_close(p_closed)
@@ -873,6 +875,10 @@ class FuturesBot:
         skip_note = getattr(self, "_entry_skip_note", "")
         if skip_note:
             lines.append(f"\n⏳ ENTRY DILEWATI: {skip_note}")
+        news_txt = self._news_lines()
+        if news_txt:
+            lines.append("\n📅 BERITA 24 JAM (no entry di jendela):")
+            lines += [f"• {t}" for t in news_txt]
 
         dc = fd.drought_cfg(self.fcfg)
         if dc:
@@ -914,6 +920,20 @@ class FuturesBot:
             msg = msg[:3940] + "\n..."
         self.notify.send(msg)
 
+    def _news_lines(self, hours: float = 24.0) -> list[str]:
+        """Berita penting <= `hours` jam ke depan + jendela larangan entry (WIB)."""
+        try:
+            if not self.news.enabled:
+                return []
+            out = []
+            for t, e in self.news.upcoming(hours):
+                a, b = self.news.window(t)
+                out.append(f"{e['title']} {fmt_wib(t)} (stop entry {fmt_wib(a)[-9:-4]}–{fmt_wib(b)[-9:-4]})")
+            return out[:6]
+        except Exception as e:  # noqa: BLE001
+            log.info("Daftar berita gagal: %s", e)
+            return []
+
     def _print_analysis(self, dom: dict | None, rows: dict):
         start = self.last_bar_for_print.to_pydatetime().astimezone()
         end = (self.last_bar_for_print + pd.Timedelta(hours=1)).to_pydatetime().astimezone()
@@ -942,6 +962,8 @@ class FuturesBot:
             + f" + Tren 4H + EMA{self.fcfg.strategy.get('ema_trend', 200)}{oi_tag} · "
             f"Exit: 2-OCO server OKX", "d"
         ))
+        for t in self._news_lines():
+            L.append(console.c(f" Berita  : {t}", "y"))
         if self.positions:
             L.append("")
             for sym, p in self.positions.items():
@@ -1000,6 +1022,16 @@ class FuturesBot:
             log.warning("Daily loss limit Futures tercapai (%.2f -> %.2f) -> stop entry hari ini", start, eq)
             self._entry_skip_note = (f"batas rugi harian {float(rk.daily_loss_limit_pct):g}% tercapai "
                                      f"({start:.2f} -> {eq:.2f} USDT), entry lanjut besok 00:00 WIB")
+            return
+        # Filter berita: jangan buka posisi baru menjelang & sesaat setelah rilis CPI/PPI/FOMC/NFP/dll
+        try:
+            news_note = self.news.skip_note() if self.news.enabled else ""
+        except Exception as e:  # noqa: BLE001  (kalender bermasalah tidak boleh menghentikan bot)
+            log.warning("Filter berita error (%s) -> diabaikan", e)
+            news_note = ""
+        if news_note:
+            log.warning("Entry Futures dilewati: %s", news_note)
+            self._entry_skip_note = news_note
             return
 
         cooldown = self.store.get("cooldown", {})
