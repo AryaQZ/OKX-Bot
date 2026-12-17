@@ -4,7 +4,7 @@ import logging
 
 import requests
 
-from .config import env
+from .config import env, okx_demo
 
 log = logging.getLogger(__name__)
 
@@ -13,8 +13,10 @@ class Notifier:
     def __init__(self, cfg):
         self.token, self.chat = env("TELEGRAM_BOT_TOKEN"), env("TELEGRAM_CHAT_ID")
         self.enabled = bool(cfg.telegram.enabled and self.token and self.chat)
+        self.prefix = "🧪 [DEMO] " if okx_demo(cfg) else ""
 
     def send(self, text: str) -> None:
+        text = self.prefix + text
         log.info(text.replace("\n", " | "))
         if not self.enabled:
             return

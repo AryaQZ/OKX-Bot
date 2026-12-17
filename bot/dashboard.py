@@ -14,7 +14,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .config import ROOT
+from .config import ROOT, futures_store_name, okx_demo
 from .state import Store
 
 log = logging.getLogger("dashboard")
@@ -166,7 +166,7 @@ def build_futures_state(cfg, store: Store, prices: _Prices) -> dict:
         start = curve[0][1]
     last_mon = hb.get("last_monitor", 0)
     return {
-        "mode": "futures", "is_futures": True, "quote": cfg.quote, "now": now,
+        "mode": "futures", "is_futures": True, "demo": okx_demo(cfg), "quote": cfg.quote, "now": now,
         "bot": {"alive": now - last_mon < max(180, 3 * cfg.loop.monitor_seconds),
                 "last_monitor": last_mon, "last_analyze": hb.get("last_analyze"),
                 "started": hb.get("pid_started"), "last_error": hb.get("last_error"),
@@ -230,7 +230,7 @@ def make_handler(cfg, token: str, prices: _Prices, futures: bool = False):
     def _open_store():
         if futures:
             from .futures_risk import FuturesPosition
-            return Store("futures", pos_cls=FuturesPosition)
+            return Store(futures_store_name(cfg), pos_cls=FuturesPosition)
         return Store(cfg.mode)
 
     class H(BaseHTTPRequestHandler):

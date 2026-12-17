@@ -18,7 +18,7 @@ import ccxt
 import pandas as pd
 
 from . import console
-from .config import ROOT
+from .config import ROOT, futures_store_name, okx_demo, okx_mode_label
 from .dominance import DominanceFeed, dominance_features
 from .exchange import Connection, DataIncomplete, data_incomplete, retry
 from .futures_exchange import FuturesMarketData, OkxFuturesBroker
@@ -65,7 +65,7 @@ class FuturesBot:
         self._alerted: set[str] = set()
         self._entry_skip_note = ""
         self._last_oi_skips: list = []
-        self.store = Store("futures", pos_cls=FuturesPosition)
+        self.store = Store(futures_store_name(cfg), pos_cls=FuturesPosition)
         # simbol yang SL server-nya belum sama dengan SL bot (disimpan -> tetap dicoba ulang setelah restart)
         self._stale_bracket: set[str] = set(self.store.get("stale_bracket", []) or [])
         self.md = FuturesMarketData()
@@ -97,11 +97,11 @@ class FuturesBot:
         cash = self.cash()
         self._print_banner(cash)
         self.notify.send(
-            f"Futures Bot start | LIVE ISOLATED {self.fcfg.risk.leverage}x | "
+            f"Futures Bot start | {okx_mode_label(self.cfg)} ISOLATED {self.fcfg.risk.leverage}x | "
             f"cash={cash:.2f} {self.cfg.quote} | posisi={len(self.positions)}"
         )
-        log.warning("MODE FUTURES LIVE (ISOLATED %sx) - UANG ASLI. Ctrl+C untuk berhenti.",
-                    self.fcfg.risk.leverage)
+        log.warning("MODE FUTURES %s (ISOLATED %sx) - %s. Ctrl+C untuk berhenti.", okx_mode_label(self.cfg),
+                    self.fcfg.risk.leverage, "UANG VIRTUAL (OKX Demo)" if okx_demo(self.cfg) else "UANG ASLI")
         self._install_signal_handlers()
         try:
             self._loop()
@@ -208,7 +208,7 @@ class FuturesBot:
         long_brk_txt = " / Breakout" if bool(st.get("breakout_enabled", False)) and bool(st.get("breakout_long", True)) else ""
         lines = [
             console.c("═" * console.W, "d"),
-            f" {console.c('OKX FUTURES BOT (LONG & SHORT)', 'b')}   mode {console.c('LIVE', 'r', 'b')}   "
+            f" {console.c('OKX FUTURES BOT (LONG & SHORT)', 'b')}   mode {console.c(okx_mode_label(self.cfg), 'y' if okx_demo(self.cfg) else 'r', 'b')}   "
             f"ISOLATED {rk.leverage}x",
             f" Modal bot  : {cash:,.2f} {self.cfg.quote}"
             + (console.c(f"  (dibatasi max_usdt = {cap:,.0f})", "d") if cap else "")
@@ -222,7 +222,8 @@ class FuturesBot:
             self._banner_daily_line(),
             (f" Dashboard  : " + console.c(f"http://127.0.0.1:{d.get('port', 8788)}", "c"))
             if d.get("enabled", True) else " Dashboard  : nonaktif",
-            " " + console.c("UANG ASLI · FUTURES ISOLATED", "r", "b") + f" · posMode: {self.broker.pos_mode}",
+            " " + (console.c("UANG VIRTUAL (OKX DEMO) · FUTURES ISOLATED", "y", "b") if okx_demo(self.cfg)
+               else console.c("UANG ASLI · FUTURES ISOLATED", "r", "b")) + f" · posMode: {self.broker.pos_mode}",
             console.c("═" * console.W, "d"),
         ]
         console.out.info("\n".join(lines))

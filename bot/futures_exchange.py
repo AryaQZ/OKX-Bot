@@ -22,7 +22,7 @@ from decimal import Decimal
 import ccxt
 import pandas as pd
 
-from .config import DATA_DIR, env, okx_proxy_opts
+from .config import DATA_DIR, okx_demo, okx_keys, okx_proxy_opts
 from .exchange import LEVERAGED, TF_MS, _ohlcv_df, looks_stable, retry
 
 log = logging.getLogger(__name__)
@@ -198,10 +198,9 @@ class OkxFuturesBroker:
     def __init__(self, cfg, require_futures_acct: bool = True):
         self.cfg = cfg
         self.fcfg = cfg.futures
-        key, secret, pw = env("OKX_API_KEY"), env("OKX_API_SECRET"), env("OKX_API_PASSPHRASE")
-        if not (key and secret and pw):
-            raise SystemExit("OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE belum diisi di .env")
+        key, secret, pw = okx_keys(cfg)
         okx_cfg = cfg.get("okx", {}) or {}
+        self.demo = okx_demo(cfg)
         self.ex = ccxt.okx({
             "apiKey": key, "secret": secret, "password": pw,
             "enableRateLimit": True, "timeout": 20000,
@@ -213,6 +212,10 @@ class OkxFuturesBroker:
                 "createOrder": "privatePostTradeOrder",
             },
         })
+        if self.demo:
+            # header x-simulated-trading: 1 -> order & saldo di OKX Demo Trading (uang virtual).
+            # Data candle untuk sinyal tetap dari pasar asli (FuturesMarketData tanpa key).
+            self.ex.set_sandbox_mode(True)
         retry(self.ex.load_markets)
         acc = retry(self.ex.private_get_account_config)["data"][0]
         self.acct_lv = str(acc.get("acctLv", "1"))
@@ -224,8 +227,8 @@ class OkxFuturesBroker:
                 "(Single-currency margin), lalu jalankan `python main.py futures-check`."
             )
         self._lev_done: set[tuple[str, str]] = set()
-        log.info("OKX FUTURES terhubung (%s | acctLv=%s | posMode=%s)",
-                 self.ex.hostname, self.acct_lv, self.pos_mode)
+        log.info("OKX FUTURES %s terhubung (%s | acctLv=%s | posMode=%s)",
+                 "DEMO" if self.demo else "LIVE", self.ex.hostname, self.acct_lv, self.pos_mode)
 
     # ---------------- saldo & info ----------------
     def cash(self) -> float:

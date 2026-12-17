@@ -109,6 +109,36 @@ def env(name: str, default: str = "") -> str:
     return os.getenv(name, default).strip()
 
 
+def okx_demo(cfg) -> bool:
+    """True jika okx.demo: true -> semua order ke OKX Demo Trading (uang virtual)."""
+    return bool(((cfg or {}).get("okx") or {}).get("demo", False))
+
+
+def okx_keys(cfg) -> tuple[str, str, str]:
+    """API key OKX sesuai mode. Demo: OKX_DEMO_API_KEY / _SECRET / _PASSPHRASE
+    (jika kosong, jatuh ke OKX_API_KEY dst. -> key live DITOLAK OKX di mode demo, jadi aman)."""
+    names = ("OKX_API_KEY", "OKX_API_SECRET", "OKX_API_PASSPHRASE")
+    if okx_demo(cfg):
+        demo = tuple(env(n.replace("OKX_", "OKX_DEMO_", 1)) for n in names)
+        if all(demo):
+            return demo
+    keys = tuple(env(n) for n in names)
+    if not all(keys):
+        pre = "OKX_DEMO_API_KEY / OKX_DEMO_API_SECRET / OKX_DEMO_API_PASSPHRASE" if okx_demo(cfg) \
+            else "OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE"
+        raise SystemExit(f"{pre} belum diisi di .env")
+    return keys
+
+
+def okx_mode_label(cfg) -> str:
+    return "DEMO" if okx_demo(cfg) else "LIVE"
+
+
+def futures_store_name(cfg) -> str:
+    """Database terpisah untuk demo agar riwayat live tidak tercampur."""
+    return "futures_demo" if okx_demo(cfg) else "futures"
+
+
 class _NotConsole(logging.Filter):
     def filter(self, record):
         return record.name != "console"

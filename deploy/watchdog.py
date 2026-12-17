@@ -17,7 +17,19 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-STATE = ROOT / "data" / "state_futures.db"
+
+
+def _demo() -> bool:
+    """okx.demo di config.yaml -> bot memakai database demo terpisah."""
+    try:
+        import yaml
+        cfg = yaml.safe_load(open(ROOT / "config.yaml", encoding="utf-8")) or {}
+        return bool((cfg.get("okx") or {}).get("demo", False))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+STATE = ROOT / "data" / ("state_futures_demo.db" if _demo() else "state_futures.db")
 MARK = ROOT / "data" / "watchdog_marks.json"
 
 
@@ -37,6 +49,8 @@ def _env() -> dict:
 def send(text: str) -> None:
     env = _env()
     tok, chat = env.get("TELEGRAM_BOT_TOKEN", ""), env.get("TELEGRAM_CHAT_ID", "")
+    if _demo():
+        text = "🧪 [DEMO] " + text
     print(text)
     if not (tok and chat):
         return

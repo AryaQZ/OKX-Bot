@@ -2,8 +2,8 @@
 #  OKX Spot Altcoin Momentum Bot  -  konfigurasi utama
 # =====================================================================
 
-# Paket ini HANYA mode live = UANG ASLI di akun OKX Anda.
 # API key diisi di file .env (Read + Trade, TANPA Withdraw, wajib IP whitelist).
+# okx.demo di bawah menentukan LIVE (uang asli) atau DEMO (OKX Demo Trading, uang virtual).
 mode: live
 
 quote: USDT
@@ -11,6 +11,12 @@ timeframe: 1h
 
 # Koneksi OKX
 okx:
+  # true  = OKX Demo Trading (uang virtual). Key dari .env: OKX_DEMO_API_KEY / OKX_DEMO_API_SECRET /
+  #         OKX_DEMO_API_PASSPHRASE (buat di OKX: Trade -> Demo Trading -> Personal center -> Demo Trading API).
+  #         Database terpisah (data/state_futures_demo.db), Telegram diberi awalan [DEMO].
+  #         Sinyal tetap dari candle pasar asli; order, saldo & SL/TP di akun demo.
+  # false = LIVE, uang asli (key OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE).
+  demo: true
   hostname: www.okx.com     # akun dari app.okx.com (US/AU) -> us.okx.com ; my.okx.com (EU) -> eea.okx.com
   trade_quote_ccy: true     # kirim tradeQuoteCcy=USDT (wajib di sebagian wilayah, aman untuk lainnya)
   proxy: "socks5h://127.0.0.1:40000"   # hanya trafik bot ke OKX lewat WARP proxy lokal; "" = koneksi langsung

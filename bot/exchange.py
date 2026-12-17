@@ -10,7 +10,7 @@ import time
 import ccxt
 import pandas as pd
 
-from .config import DATA_DIR, env, okx_proxy_opts
+from .config import DATA_DIR, okx_demo, okx_keys, okx_proxy_opts
 
 log = logging.getLogger(__name__)
 TF_MS = {"1h": 3_600_000, "4h": 14_400_000, "15m": 900_000, "1d": 86_400_000}
@@ -294,9 +294,7 @@ class OkxBroker:
     def __init__(self, cfg):
         self.cfg = cfg
         self.name = "live"
-        key, secret, pw = env("OKX_API_KEY"), env("OKX_API_SECRET"), env("OKX_API_PASSPHRASE")
-        if not (key and secret and pw):
-            raise SystemExit("OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE belum diisi di .env")
+        key, secret, pw = okx_keys(cfg)
         okx_cfg = cfg.get("okx", {}) or {}
         self.ex = ccxt.okx({"apiKey": key, "secret": secret, "password": pw,
                             "enableRateLimit": True, "timeout": 20000,
@@ -305,10 +303,12 @@ class OkxBroker:
                             "options": {"defaultType": "spot", "adjustForTimeDifference": True,
                                         # endpoint tunggal POST /api/v5/trade/order (default ccxt: batch)
                                         "createOrder": "privatePostTradeOrder"}})
+        if okx_demo(cfg):
+            self.ex.set_sandbox_mode(True)   # OKX Demo Trading (uang virtual)
         self.send_quote_ccy = bool(okx_cfg.get("trade_quote_ccy", True))
         retry(self.ex.load_markets)
         self._balances([cfg.quote])   # validasi key sejak awal
-        log.info("OKX %s terhubung (%s)", self.name.upper(), self.ex.hostname)
+        log.info("OKX %s%s terhubung (%s)", self.name.upper(), " DEMO" if okx_demo(cfg) else "", self.ex.hostname)
 
     # ---------------- util ----------------
     def _balances(self, ccys: list[str] | None = None) -> dict[str, dict]:

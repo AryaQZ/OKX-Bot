@@ -37,12 +37,13 @@ def run_check(cfg, roundtrip: bool = False):
     # 1. koneksi + API key
     try:
         b = OkxBroker(cfg)
-        r.add(OK, "API key & koneksi", f"{b.ex.hostname} (LIVE)")
+        r.add(OK, "API key & koneksi", f"{b.ex.hostname} ({'DEMO' if b.ex.headers.get('x-simulated-trading') else 'LIVE'})")
     except SystemExit as e:
         r.add(FAIL, "API key", str(e)); return _summary(r)
     except ccxt.AuthenticationError as e:
         r.add(FAIL, "API key ditolak", f"{e}"[:160])
-        print("   -> Cek key/secret/passphrase (key dari akun LIVE, bukan Demo Trading).\n"
+        print("   -> Cek key/secret/passphrase. okx.demo: true -> pakai key Demo Trading "
+              "(OKX_DEMO_API_*); okx.demo: false -> key akun LIVE.\n"
               "   -> Akun dari app.okx.com (US/AU) atau my.okx.com (EU)? set okx.hostname di config.")
         return _summary(r)
     except Exception as e:  # noqa: BLE001

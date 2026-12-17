@@ -24,7 +24,7 @@ def run_futures_check(cfg, roundtrip: bool = False):
 
     try:
         b = OkxFuturesBroker(cfg, require_futures_acct=False)
-        r.add(OK, "API key & koneksi", f"{b.ex.hostname} (LIVE SWAP)")
+        r.add(OK, "API key & koneksi", f"{b.ex.hostname} ({'DEMO' if b.demo else 'LIVE'} SWAP)")
     except SystemExit as e:
         r.add(FAIL, "API key", str(e))
         return _summary(r)

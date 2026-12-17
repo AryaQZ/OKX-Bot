@@ -14,7 +14,7 @@ import sys
 
 import pandas as pd
 
-from bot.config import load_config, setup_logging
+from bot.config import futures_store_name, load_config, okx_demo, okx_mode_label, setup_logging
 
 pd.set_option("display.width", 200)
 pd.set_option("display.max_columns", 20)
@@ -239,7 +239,8 @@ def cmd_futures_backtest(cfg, args):
 def cmd_futures_run(cfg, args):
     from bot.futures_live import FuturesBot
     if not args.yes:
-        ans = input(f"MODE FUTURES LIVE (ISOLATED {cfg.futures.risk.leverage}x) = UANG ASLI. "
+        ans = input(f"MODE FUTURES {okx_mode_label(cfg)} (ISOLATED {cfg.futures.risk.leverage}x) = "
+                    f"{'UANG VIRTUAL (OKX Demo)' if okx_demo(cfg) else 'UANG ASLI'}. "
                     "Ketik 'FUTURES' untuk lanjut: ")
         if ans.strip() != "FUTURES":
             sys.exit("Dibatalkan.")
@@ -265,9 +266,9 @@ def cmd_futures_dashboard(cfg, args):
 def cmd_futures_status(cfg, args):
     from bot.futures_risk import FuturesPosition
     from bot.state import Store
-    st = Store("futures", pos_cls=FuturesPosition)
+    st = Store(futures_store_name(cfg), pos_cls=FuturesPosition)
     pos = st.positions()
-    print(f"\nMODE FUTURES LIVE (ISOLATED {cfg.futures.risk.leverage}x) | posisi terbuka: {len(pos)}")
+    print(f"\nMODE FUTURES {okx_mode_label(cfg)} (ISOLATED {cfg.futures.risk.leverage}x) | posisi terbuka: {len(pos)}")
     for p in pos.values():
         print(f"  {p.side.upper():<5} {p.symbol:<16} entry {p.entry_price:.6g} margin {p.margin:.2f} "
               f"stop {p.stop:.6g} SL_OKX={'Y' if p.sl_algo_id else 'N'} TP1={'done' if p.tp1_done else '-'}")

@@ -25,6 +25,7 @@ header{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;margin-botto
 h1{font-size:18px;margin:0;font-weight:650;letter-spacing:.2px}
 .badge{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;background:var(--panel2);border:1px solid var(--line)}
 .badge.live{background:var(--red-bg);color:var(--red);border-color:transparent}
+.badge.demo{background:var(--amber-bg);color:var(--amber);border-color:transparent}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
 .dot.on{background:var(--green);box-shadow:0 0 0 3px var(--green-bg)} .dot.off{background:var(--red);box-shadow:0 0 0 3px var(--red-bg)}
 .spacer{flex:1}
@@ -206,8 +207,8 @@ function kpis(){
 
 function header(){
   const m = $("mode");
-  m.textContent = S.is_futures ? "FUTURES LIVE" : S.mode.toUpperCase();
-  m.className = "badge live";
+  m.textContent = S.is_futures ? (S.demo ? "FUTURES DEMO" : "FUTURES LIVE") : S.mode.toUpperCase();
+  m.className = "badge " + (S.demo ? "demo" : "live");
   document.title = S.is_futures ? "Altcoin Bot — FUTURES" : "Altcoin Bot Dashboard";
   document.querySelector("h1").textContent = S.is_futures ? "Altcoin Futures Bot (Long & Short)" : "Altcoin Momentum Bot";
   const b = S.bot;
