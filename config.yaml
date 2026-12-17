@@ -314,14 +314,22 @@ futures:
     enabled: true
     pre_hours: 3              # tidak buka posisi baru mulai 3 jam SEBELUM rilis
     post_minutes: 30          # ... sampai 30 menit SESUDAH rilis (entry lagi setelah harga tenang)
-    currencies: [USD]         # berita AS (CPI, PPI, FOMC/suku bunga, NFP, Retail Sales, GDP, PCE, dll)
-    impacts: [High]           # semua berita "High impact" di kalender Forex Factory
-    include_keywords:         # + berita Medium yang judulnya mengandung kata ini (perumahan)
-      - Housing Starts
-      - Building Permits
-      - Existing Home Sales
-      - New Home Sales
-      - Pending Home Sales
+    currencies: [USD]         # berita AS
+    impacts: []               # [] = TIDAK memblokir semua "High impact"; hanya berita di daftar bawah
+                              # 2026-12-17: hanya berita berefek BESAR ke crypto. Dihapus (efek kecil-sedang):
+                              # PPI, Retail Sales, GDP, ISM PMI, JOLTS, Unemployment Claims, kepercayaan
+                              # konsumen, FOMC Minutes, pidato pejabat Fed, ADP, 5 berita perumahan.
+    include_keywords:         # judul berita yang mengandung kata ini -> entry baru ditahan
+      - Federal Funds Rate    # keputusan suku bunga Fed (FOMC)
+      - FOMC Statement
+      - FOMC Press Conference # konferensi pers Ketua Fed setelah FOMC
+      - CPI                   # inflasi: CPI & Core CPI (m/m, y/y)
+      - Non-Farm Employment Change   # NFP
+      - Unemployment Rate
+      - Average Hourly Earnings
+      - PCE Price Index       # inflasi versi Fed: PCE & Core PCE
+    exclude_keywords:         # ... kecuali judulnya mengandung kata ini
+      - ADP                   # ADP Non-Farm Employment Change (data swasta, efek kecil)
     refresh_hours: 6          # ambil ulang kalender tiap 6 jam (cache: data/news_calendar.json)
   fees:
     taker_pct: 0.05           # OKX SWAP tier dasar: taker 0.05% (setengah dari spot!)

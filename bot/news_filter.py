@@ -1,4 +1,4 @@
-"""Filter berita ekonomi terjadwal (CPI, PPI, suku bunga/FOMC, NFP, Retail Sales, GDP, PCE, perumahan, ...).
+"""Filter berita ekonomi terjadwal AS yang efeknya BESAR ke crypto (FOMC, CPI, NFP, PCE).
 
 Rilis data besar AS sering membuat harga melonjak tiba-tiba, bahkan SEBELUM jam rilis (posisi ditutup /
 dipasang menjelang berita). Kejadian 2026-12-15: short dibuka 18:00 WIB, PPI rilis 20:30 WIB, lonjakan
@@ -37,10 +37,14 @@ DEFAULTS = {
     "pre_hours": 3.0,
     "post_minutes": 30.0,
     "currencies": ["USD"],
-    "impacts": ["High"],
-    # berita berdampak Medium yang tetap dihindari jika judulnya mengandung kata ini
-    "include_keywords": ["Housing Starts", "Building Permits", "Existing Home Sales", "New Home Sales",
-                         "Pending Home Sales"],
+    # label impact Forex Factory yang SEMUA beritanya dihindari ([] = hanya pakai daftar kata di bawah)
+    "impacts": [],
+    # berita yang dihindari jika judulnya mengandung kata ini (apa pun label impact-nya)
+    "include_keywords": ["Federal Funds Rate", "FOMC Statement", "FOMC Press Conference",
+                         "CPI", "Non-Farm Employment Change", "Unemployment Rate", "Average Hourly Earnings",
+                         "PCE Price Index"],
+    # ... kecuali judulnya mengandung kata ini (ADP = data tenaga kerja swasta, efek kecil)
+    "exclude_keywords": ["ADP"],
     "refresh_hours": 6.0,
 }
 
@@ -110,12 +114,16 @@ class NewsFilter:
         cur = {x.upper() for x in c["currencies"]}
         imp = {x.lower() for x in c["impacts"]}
         kws = [k.lower() for k in c["include_keywords"]]
+        excl = [k.lower() for k in (c.get("exclude_keywords") or [])]
         out = []
         for e in self.events:
             if str(e.get("country", "")).upper() not in cur:
                 continue
             title = str(e.get("title", ""))
-            if str(e.get("impact", "")).lower() not in imp and not any(k in title.lower() for k in kws):
+            tl = title.lower()
+            if any(k in tl for k in excl):
+                continue
+            if str(e.get("impact", "")).lower() not in imp and not any(k in tl for k in kws):
                 continue
             try:
                 t = pd.Timestamp(e["date"]).tz_convert("UTC")
