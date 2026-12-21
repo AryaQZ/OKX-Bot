@@ -120,6 +120,7 @@ class GridBot:
         self.status: dict[str, dict] = {}       # coin -> hasil evaluasi candle terakhir
         self.last_bar: pd.Timestamp | None = None
         self.last_equity_ts = 0.0
+        self._last_report_slot: int | None = None
         self.started = time.time()
         self.inst = {c: self.broker.ex.market(s)["id"] for c, s in self.syms.items()
                      if s in self.broker.ex.markets}
@@ -278,7 +279,50 @@ class GridBot:
             free, eq = self.balance()
             self.store.record_equity(eq, free)
             self.last_equity_ts = time.time()
+        try:
+            self._maybe_grid_report()
+        except Exception as e:  # noqa: BLE001  (laporan gagal tidak boleh mengganggu monitor)
+            log.warning("Laporan grid 10 menit gagal: %s", e)
         self._heartbeat("monitor")
+
+    def _maybe_grid_report(self):
+        """Laporan singkat GRID AKTIF ke Telegram tiap N menit (telegram.position_report_min, default 10;
+        0 = mati), hanya jika ada grid aktif. Slot awal jam dilewati (sudah ada laporan 1 jam)."""
+        mins = int(float(self.cfg.telegram.get("position_report_min", 10) or 0))
+        if mins <= 0 or not self.grids or not self.notify.enabled:
+            return
+        now = pd.Timestamp.now(tz="UTC")
+        slot = int(now.timestamp() // (mins * 60))
+        if self._last_report_slot is None:
+            self._last_report_slot = slot          # baru start: tunggu slot berikutnya
+            return
+        if slot == self._last_report_slot:
+            return
+        self._last_report_slot = slot
+        if now.minute < mins:
+            return
+        prices = self.md.last_prices([self.syms[c] for c in self.grids])
+        lines = [f"📌 GRID AKTIF | {_wib(now)}"]
+        total = 0.0
+        for c, g in self.grids.items():
+            d = g.get("last") or {}
+            px = prices.get(self.syms[c]) or g["start_px"]
+            pnl = _f(d.get("totalPnl")); total += pnl
+            sz = _f(g.get("sz"))
+            pos = (px - g["lo"]) / (g["hi"] - g["lo"]) * 100 if g["hi"] > g["lo"] else 0.0
+            sgn = 1.0 if g["side"] == "long" else -1.0
+            d_sl = (g["sl"] / px - 1) * 100
+            liq = _f(d.get("liqPx"))
+            liq_txt = f" | likuidasi {liq:.6g} ({(liq / px - 1) * 100:+.1f}%)" if liq else ""
+            lines.append(
+                f"• {g['side'].upper()} {c}{' (menutup...)' if g.get('state') == 'stopping' else ''}\n"
+                f"  {g['start_px']:.6g} → {px:.6g} ({(px / g['start_px'] - 1) * 100 * sgn:+.2f}% searah grid) | "
+                f"posisi di range {pos:.0f}%\n"
+                f"  PnL {pnl:+.2f} USDT ({pnl / sz * 100 if sz else 0:+.1f}% modal) | grid {_f(d.get('gridProfit')):+.2f} / "
+                f"mengambang {_f(d.get('floatProfit')):+.2f} | TP {int(_f(d.get('arbitrageNum')))}x\n"
+                f"  stop-loss {g['sl']:.6g} ({d_sl:+.1f}%){liq_txt}")
+        lines.append(f"Total PnL grid aktif: {total:+.2f} USDT")
+        self.notify.send("\n".join(lines))
 
     def _finalize(self, coin: str, reason: str):
         """Grid sudah tidak aktif di OKX: ambil hasil akhir, catat trade, kabari Telegram."""
