@@ -39,6 +39,7 @@ DEFAULTS = {
     "dominance_filter": True,
     "min_investment_usdt": 10.0,
     "history_days": 110,
+    "liq_guard_pct": 5.0,
 }
 
 
@@ -118,6 +119,13 @@ def plan_range(price: float, atrp: float, gp: dict) -> tuple[float, float, int]:
     return lo, hi, n
 
 
+def liq_distance_pct(side: str, price: float, liq_px: float) -> float | None:
+    """Jarak harga ke titik likuidasi (%) ke arah yang merugikan grid. None jika OKX belum memberi liqPx."""
+    if not liq_px or liq_px <= 0 or not price or price <= 0:
+        return None
+    return ((price - liq_px) if side == "long" else (liq_px - price)) / price * 100
+
+
 def exit_reason(grid: dict, close: float, low: float, high: float, st: dict) -> str | None:
     """Alasan menutup grid pada candle terakhir, atau None. grid: dict dengan side, lo, hi."""
     side, lo, hi = grid["side"], float(grid["lo"]), float(grid["hi"])
@@ -144,4 +152,5 @@ EXIT_TXT = {
     "tren_berbalik": "tren besar berbalik (SMA BTC / koin)",
     "okx_stop": "dihentikan di OKX (SL server / likuidasi / manual)",
     "manual": "dihentikan manual",
+    "likuidasi_dekat": "pengaman likuidasi: harga terlalu dekat ke titik likuidasi",
 }

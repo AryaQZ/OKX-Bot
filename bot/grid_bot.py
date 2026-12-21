@@ -274,6 +274,7 @@ class GridBot:
             if g.get("state") == "stopping" and time.time() - g.get("stop_ts", 0) > 600:
                 log.warning("%s: grid belum berhenti 10 menit setelah perintah stop -> kirim ulang", coin)
                 self._stop(coin, g.get("stop_reason") or "manual")
+        self._liq_guard()
         self._save()
         if time.time() - self.last_equity_ts >= EQUITY_EVERY_S:
             free, eq = self.balance()
@@ -284,6 +285,36 @@ class GridBot:
         except Exception as e:  # noqa: BLE001  (laporan gagal tidak boleh mengganggu monitor)
             log.warning("Laporan grid 10 menit gagal: %s", e)
         self._heartbeat("monitor")
+
+    def _liq_guard(self):
+        """Pengaman likuidasi: grid bertambah posisi saat harga melawan arahnya, sehingga titik likuidasi
+        bergeser mendekati harga dan bisa melewati stop-loss server. Jika jarak harga ke likuidasi
+        < grid.liq_guard_pct (default 5%, 0 = mati), grid ditutup bot sebelum OKX melikuidasi."""
+        lim = float(self.gp.get("liq_guard_pct") or 0)
+        if lim <= 0:
+            return
+        run = {c: g for c, g in self.grids.items()
+               if g.get("state") == "running" and _f((g.get("last") or {}).get("liqPx")) > 0}
+        if not run:
+            return
+        try:
+            prices = self.md.last_prices([self.syms[c] for c in run])
+        except Exception as e:  # noqa: BLE001
+            log.warning("Pengaman likuidasi: harga belum bisa diambil (%s) -> cek lagi putaran berikut", e)
+            return
+        for c, g in run.items():
+            px = prices.get(self.syms[c])
+            liq = _f(g["last"].get("liqPx"))
+            dist = gs.liq_distance_pct(g["side"], px, liq)
+            if dist is None or dist >= lim:
+                continue
+            log.warning("%s: harga %.6g tinggal %.2f%% dari likuidasi %.6g -> tutup grid", c, px, dist, liq)
+            self.notify.send(
+                f"🛡 PENGAMAN LIKUIDASI {c}\n"
+                f"Harga {px:.6g} tinggal {dist:.1f}% dari titik likuidasi {liq:.6g} (batas {lim:g}%)\n"
+                f"-> grid {g['side'].upper()} ditutup sekarang supaya modal grid tidak habis dilikuidasi. "
+                f"PnL saat ini {_f(g['last'].get('totalPnl')):+.2f} {self.cfg.quote}")
+            self._stop(c, "likuidasi_dekat")
 
     def _maybe_grid_report(self):
         """Laporan singkat GRID AKTIF ke Telegram tiap N menit (telegram.position_report_min, default 10;
