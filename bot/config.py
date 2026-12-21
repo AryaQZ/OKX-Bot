@@ -134,6 +134,11 @@ def okx_mode_label(cfg) -> str:
     return "DEMO" if okx_demo(cfg) else "LIVE"
 
 
+def grid_store_name(cfg) -> str:
+    """Database bot grid futures (terpisah dari bot futures tren), demo & live juga terpisah."""
+    return "grid_demo" if okx_demo(cfg) else "grid"
+
+
 def futures_store_name(cfg) -> str:
     """Database terpisah untuk demo agar riwayat live tidak tercampur."""
     return "futures_demo" if okx_demo(cfg) else "futures"

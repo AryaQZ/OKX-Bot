@@ -1,0 +1,505 @@
+"""Bot GRID FUTURES ikut tren (OKX contract grid bawaan) - menggantikan bot futures tren saat grid.enabled.
+
+Bot ini TIDAK menaruh order grid sendiri: grid dijalankan oleh fitur "Contract Grid" di server OKX
+(sama seperti grid di aplikasi). Bot hanya memutuskan, tiap candle 1H tutup:
+  - kapan grid LONG / SHORT dibuka di tiap koin, dengan range & jumlah grid otomatis,
+  - kapan grid ditutup (tren besar berbalik, harga keluar range).
+Aturan lengkap: bot/grid_strategy.py. Stop-loss range juga dipasang di server OKX (slTriggerPx),
+jadi tetap terlindungi saat bot mati.
+
+State (terpisah dari bot futures tren): data/state_grid.db (live) atau data/state_grid_demo.db (demo).
+"""
+from __future__ import annotations
+
+import logging
+import math
+import time
+import traceback
+
+import ccxt
+import pandas as pd
+
+from . import console
+from .config import ROOT, grid_store_name, okx_demo, okx_mode_label
+from .dominance import DominanceFeed, dominance_features
+from .exchange import Connection, DataIncomplete, retry
+from .futures_exchange import FuturesMarketData, OkxFuturesBroker
+from . import grid_strategy as gs
+from .notifier import Notifier
+from .state import Store
+
+log = logging.getLogger("grid")
+STOP_FILE = ROOT / "STOP_FUTURES"     # file pause yang sama dengan bot futures: tidak membuka grid baru
+ALGO = "contract_grid"
+EQUITY_EVERY_S = 300
+INCOMPLETE_GRACE_MIN = 10
+WIB = pd.Timedelta(hours=7)
+
+
+def _f(x, default=0.0) -> float:
+    try:
+        v = float(x)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _wib(ts: float | pd.Timestamp) -> str:
+    t = pd.Timestamp(ts, unit="s", tz="UTC") if isinstance(ts, (int, float)) else ts
+    return (t + WIB).strftime("%d %b %H:%M WIB")
+
+
+class GridApi:
+    """Pembungkus endpoint OKX /api/v5/tradingBot/grid/* untuk contract grid."""
+
+    def __init__(self, ex: ccxt.okx):
+        self.ex = ex
+
+    @staticmethod
+    def _first(res: dict) -> dict:
+        data = (res or {}).get("data") or []
+        d = data[0] if data else {}
+        if str(d.get("sCode", "0")) not in ("0", ""):
+            raise ccxt.ExchangeError(f"OKX grid ditolak: sCode={d.get('sCode')} {d.get('sMsg')}")
+        return d
+
+    def max_grid_qty(self, inst_id: str, lo: str, hi: str, lev: int) -> int | None:
+        try:
+            r = retry(self.ex.public_get_tradingbot_grid_grid_quantity,
+                      {"instId": inst_id, "runType": "2", "algoOrdType": ALGO, "maxPx": hi, "minPx": lo,
+                       "lever": str(lev)}, tries=3)
+            return int(_f(((r.get("data") or [{}])[0]).get("maxGridQty"), 0)) or None
+        except Exception as e:  # noqa: BLE001
+            log.info("max grid quantity %s tidak didapat (%s)", inst_id, e)
+            return None
+
+    def place(self, inst_id: str, side: str, lo: str, hi: str, n: int, sz: str, lev: int, sl: str) -> str:
+        """Buka contract grid. TIDAK di-retry (cegah grid ganda); timeout dicek lewat daftar grid aktif."""
+        params = {"instId": inst_id, "algoOrdType": ALGO, "maxPx": hi, "minPx": lo, "gridNum": str(n),
+                  "runType": "2", "sz": sz, "direction": side, "lever": str(lev), "basePos": True,
+                  "slTriggerPx": sl}
+        d = self._first(self.ex.private_post_tradingbot_grid_order_algo(params))
+        if not d.get("algoId"):
+            raise ccxt.ExchangeError(f"OKX grid tanpa algoId: {d}")
+        return str(d["algoId"])
+
+    def stop(self, algo_id: str, inst_id: str) -> None:
+        """Hentikan grid & tutup semua posisinya dengan market (stopType 1)."""
+        self._first(self.ex.private_post_tradingbot_grid_stop_order_algo(
+            [{"algoId": algo_id, "instId": inst_id, "algoOrdType": ALGO, "stopType": "1"}]))
+
+    def pending(self) -> list[dict]:
+        return list(retry(self.ex.private_get_tradingbot_grid_orders_algo_pending,
+                          {"algoOrdType": ALGO}).get("data") or [])
+
+    def history(self, algo_id: str) -> dict | None:
+        r = retry(self.ex.private_get_tradingbot_grid_orders_algo_history, {"algoOrdType": ALGO, "algoId": algo_id})
+        data = r.get("data") or []
+        return data[0] if data else None
+
+
+class GridBot:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.gp = gs.grid_params(cfg)
+        self.lev = int(self.gp["leverage"])
+        self.coins = [c.upper() for c in self.gp["coins"]]
+        self.syms = {c: gs.swap_symbol(c, cfg.quote) for c in self.coins}
+        self._stop_reason = ""
+        self._err_streak = 0
+        self._last_err_alert = 0.0
+        self.store = Store(grid_store_name(cfg))
+        self.md = FuturesMarketData()
+        self.broker = OkxFuturesBroker(cfg, require_futures_acct=True)
+        self.api = GridApi(self.broker.ex)
+        self.dom = DominanceFeed(cfg)
+        self.notify = Notifier(cfg)
+        self.grids: dict[str, dict] = dict(self.store.get("grids", {}) or {})   # coin -> info grid bot
+        self.foreign: set[str] = set()          # koin yang punya grid lain (dibuat manual) -> tidak disentuh
+        self.live: dict[str, dict] = {}         # algoId -> data pending terbaru dari OKX
+        self.status: dict[str, dict] = {}       # coin -> hasil evaluasi candle terakhir
+        self.last_bar: pd.Timestamp | None = None
+        self.last_equity_ts = 0.0
+        self.started = time.time()
+        self.inst = {c: self.broker.ex.market(s)["id"] for c, s in self.syms.items()
+                     if s in self.broker.ex.markets}
+        missing = [c for c in self.coins if c not in self.inst]
+        if missing:
+            log.warning("Koin tidak tersedia di akun %s, dilewati: %s", okx_mode_label(cfg), ", ".join(missing))
+            self.coins = [c for c in self.coins if c in self.inst]
+        self._reconcile()
+
+    # ------------------------------------------------------------------ state
+    def _save(self):
+        self.store.set("grids", self.grids)
+
+    def _reconcile(self):
+        """Samakan catatan bot dengan grid yang benar-benar aktif di OKX (setelah restart)."""
+        self._refresh_live()
+        ours = {g["algo_id"] for g in self.grids.values()}
+        for coin, g in list(self.grids.items()):
+            if g["algo_id"] not in self.live:
+                self._finalize(coin, g.get("stop_reason") or "okx_stop")
+        inst2coin = {v: k for k, v in self.inst.items()}
+        for aid, d in self.live.items():
+            coin = inst2coin.get(str(d.get("instId")))
+            if coin and aid not in ours:
+                self.foreign.add(coin)
+                log.warning("%s: ada contract grid lain di OKX (algoId %s, bukan buatan bot) -> koin ini tidak "
+                            "disentuh bot sampai grid itu dihentikan", coin, aid)
+
+    def _refresh_live(self):
+        self.live = {str(d.get("algoId")): d for d in self.api.pending()}
+
+    # ------------------------------------------------------------------ akun
+    def balance(self) -> tuple[float, float]:
+        """(saldo USDT bebas, total ekuitas = bebas + margin & PnL semua grid aktif bot)."""
+        data = retry(self.broker.ex.private_get_account_balance, {"ccy": self.cfg.quote})["data"]
+        free = 0.0
+        for d in (data[0].get("details", []) if data else []):
+            if d.get("ccy") == self.cfg.quote:
+                free = _f(d.get("availBal"))
+        in_grids = sum(_f(g.get("sz")) + _f(self.live.get(g["algo_id"], {}).get("totalPnl"))
+                       for g in self.grids.values() if g.get("state") == "running")
+        return free, free + in_grids
+
+    # ------------------------------------------------------------------ loop
+    def run(self):
+        free, eq = self.balance()
+        self._banner(free, eq)
+        self.notify.send(
+            f"Grid Futures Bot start | {okx_mode_label(self.cfg)} {self.lev}x | ekuitas {eq:,.2f} {self.cfg.quote} "
+            f"(bebas {free:,.2f}) | grid aktif {len(self.grids)}/{len(self.coins)} | koin: {', '.join(self.coins)}")
+        log.warning("MODE GRID FUTURES %s (%sx) - %s. Ctrl+C untuk berhenti.", okx_mode_label(self.cfg), self.lev,
+                    "UANG VIRTUAL (OKX Demo)" if okx_demo(self.cfg) else "UANG ASLI")
+        self._install_signal_handlers()
+        try:
+            self._loop()
+        finally:
+            why = self._stop_reason or "proses berhenti tidak normal"
+            log.warning("Grid Bot berhenti: %s", why)
+            if self._stop_reason:
+                try:
+                    hb = self.store.get("heartbeat", {}) or {}
+                    hb["stopped"] = {"ts": time.time(), "why": why}
+                    self.store.set("heartbeat", hb)
+                except Exception:  # noqa: BLE001
+                    pass
+            self.notify.send(f"⛔ Grid Bot BERHENTI ({why}) | grid aktif={len(self.grids)} "
+                             f"(grid & stop-loss tetap jalan di server OKX)")
+
+    def _install_signal_handlers(self):
+        import signal
+
+        def _handler(signum, _frame):
+            if self._stop_reason:
+                raise KeyboardInterrupt
+            self._stop_reason = f"sinyal {signal.Signals(signum).name}"
+            log.warning("Menerima %s -> bot berhenti setelah langkah yang sedang berjalan selesai", self._stop_reason)
+
+        for name in ("SIGTERM", "SIGHUP", "SIGINT"):
+            sig = getattr(signal, name, None)
+            if sig is not None:
+                try:
+                    signal.signal(sig, _handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _loop(self):
+        delay = float(self.cfg.loop.candle_close_delay_s)
+        while not self._stop_reason:
+            try:
+                now = pd.Timestamp.now(tz="UTC")
+                bar = now.floor("1h") - pd.Timedelta(hours=1)
+                self.monitor()
+                if (now - now.floor("1h")).total_seconds() >= delay and bar != self.last_bar:
+                    self.analyze(bar)
+                    self.last_bar = bar
+                self._err_streak = 0
+            except KeyboardInterrupt:
+                self._stop_reason = self._stop_reason or "Ctrl+C"
+                raise
+            except (ccxt.NetworkError, DataIncomplete) as e:
+                log.warning("Putaran ditunda (%s: %s) -> diulang", type(e).__name__, str(e)[-200:])
+                self._on_loop_error(f"{type(e).__name__}: {str(e)[-200:]}")
+                self._sleep(15)
+                continue
+            except Exception as e:  # noqa: BLE001
+                log.error("Error loop Grid: %s\n%s", e, traceback.format_exc())
+                self._on_loop_error(f"{type(e).__name__}: {e}")
+                self._sleep(15)
+                continue
+            now = pd.Timestamp.now(tz="UTC")
+            due = now.floor("1h") + pd.Timedelta(seconds=delay)
+            if now >= due:
+                due += pd.Timedelta(hours=1)
+            self._sleep(max(1.0, min(float(self.cfg.loop.monitor_seconds), (due - now).total_seconds())))
+
+    def _sleep(self, seconds: float):
+        end = time.time() + seconds
+        while not self._stop_reason and time.time() < end:
+            time.sleep(min(1.0, max(0.0, end - time.time())))
+
+    def _on_loop_error(self, msg: str):
+        self._err_streak += 1
+        try:
+            self._heartbeat(error=msg)
+        except Exception as e:  # noqa: BLE001
+            log.error("heartbeat gagal: %s", e)
+        if self._err_streak >= 3 and time.time() - self._last_err_alert > 1800:
+            self._last_err_alert = time.time()
+            self.notify.send(f"⚠ Grid Bot error {self._err_streak}x berturut-turut: {msg[:300]}")
+
+    def _heartbeat(self, kind: str = "monitor", error: str | None = None):
+        hb = self.store.get("heartbeat", {}) or {}
+        hb.update({"mode": "grid", "pid_started": self.started, f"last_{kind}": time.time(),
+                   "universe": self.coins, "paused": STOP_FILE.exists(),
+                   "order_type": f"contract grid {self.lev}x", "err_streak": self._err_streak,
+                   "net": Connection.snapshot()})
+        if error:
+            hb["last_error"] = {"ts": time.time(), "msg": error[:300]}
+        self.store.set("heartbeat", hb)
+
+    # ------------------------------------------------------------------ monitor (tiap ~60 detik)
+    def monitor(self):
+        self._refresh_live()
+        for coin, g in list(self.grids.items()):
+            d = self.live.get(g["algo_id"])
+            if d is None:                              # grid sudah berhenti (SL server / likuidasi / manual / bot)
+                self._finalize(coin, g.get("stop_reason") or "okx_stop")
+                continue
+            g["last"] = {k: d.get(k) for k in ("totalPnl", "gridProfit", "floatProfit", "pnlRatio", "arbitrageNum",
+                                               "liqPx", "state", "investment")}
+            if g.get("state") == "stopping" and time.time() - g.get("stop_ts", 0) > 600:
+                log.warning("%s: grid belum berhenti 10 menit setelah perintah stop -> kirim ulang", coin)
+                self._stop(coin, g.get("stop_reason") or "manual")
+        self._save()
+        if time.time() - self.last_equity_ts >= EQUITY_EVERY_S:
+            free, eq = self.balance()
+            self.store.record_equity(eq, free)
+            self.last_equity_ts = time.time()
+        self._heartbeat("monitor")
+
+    def _finalize(self, coin: str, reason: str):
+        """Grid sudah tidak aktif di OKX: ambil hasil akhir, catat trade, kabari Telegram."""
+        g = self.grids.get(coin)
+        if not g:
+            return
+        try:
+            h = self.api.history(g["algo_id"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: riwayat grid %s belum bisa diambil (%s) -> coba lagi nanti", coin, g["algo_id"], e)
+            return
+        if h is None and time.time() - g.get("stop_ts", g["start_ts"]) < 1800:
+            return                                     # riwayat OKX belum muncul -> tunggu
+        last = g.get("last") or {}
+        pnl = _f((h or {}).get("totalPnl"), _f(last.get("totalPnl")))
+        sz = _f(g.get("sz"))
+        end_ts = _f((h or {}).get("uTime"), time.time() * 1000) / 1000
+        px = None
+        try:
+            px = self.md.last_prices([self.syms[coin]]).get(self.syms[coin])
+        except Exception:  # noqa: BLE001
+            pass
+        self.store.record_trade({
+            "symbol": self.syms[coin], "side": g["side"],
+            "entry_time": str(pd.Timestamp(g["start_ts"], unit="s", tz="UTC")),
+            "exit_time": str(pd.Timestamp(end_ts, unit="s", tz="UTC")),
+            "entry_price": g["start_px"], "exit_price": px or 0.0, "qty": 0.0, "cost": sz,
+            "proceeds": sz + pnl, "pnl": pnl, "pnl_pct": pnl / sz * 100 if sz else 0.0, "r_multiple": 0.0,
+            "bars": int((end_ts - g["start_ts"]) / 3600), "reason": reason, "regime": g.get("regime", ""),
+            "entry_score": int(_f((h or last).get("arbitrageNum"), 0)), "trigger": "contract_grid",
+            "leverage": float(self.lev), "fees": 0.0,
+        })
+        del self.grids[coin]
+        self._save()
+        self.notify.send(
+            f"GRID {g['side'].upper()} {coin} SELESAI | {gs.EXIT_TXT.get(reason, reason)}\n"
+            f"PnL {pnl:+.2f} {self.cfg.quote} ({pnl / sz * 100 if sz else 0:+.2f}% modal grid) | "
+            f"TP terisi {int(_f((h or last).get('arbitrageNum'), 0))}x | umur {(end_ts - g['start_ts']) / 3600:.0f} jam")
+
+    def _stop(self, coin: str, reason: str):
+        g = self.grids[coin]
+        try:
+            self.api.stop(g["algo_id"], g["inst_id"])
+        except Exception as e:  # noqa: BLE001
+            log.error("%s: perintah stop grid gagal (%s) -> dicoba lagi di putaran berikut", coin, e)
+            self.notify.send(f"⚠ {coin}: stop grid gagal ({str(e)[:200]}) -> dicoba lagi")
+        g["state"], g["stop_reason"], g["stop_ts"] = "stopping", reason, time.time()
+        self._save()
+
+    # ------------------------------------------------------------------ analisa (tiap candle 1H tutup)
+    def _data(self, bar: pd.Timestamp) -> tuple[dict, pd.DataFrame]:
+        days = int(self.gp["history_days"])
+        btc_sym = gs.swap_symbol("BTC", self.cfg.quote)
+        dfs = {"BTC": self.md.ohlcv_history(btc_sym, days)}
+        for c in self.coins:
+            if c != "BTC":
+                dfs[c] = self.md.ohlcv_history(self.syms[c], days)
+        late = (pd.Timestamp.now(tz="UTC") - (bar + pd.Timedelta(hours=1))).total_seconds() / 60
+        stale = [c for c, d in dfs.items() if not len(d) or d.index[-1] < bar]
+        if stale and late < INCOMPLETE_GRACE_MIN:
+            raise DataIncomplete(f"candle {bar:%H:%M} UTC belum tersedia untuk {', '.join(stale)}")
+        return dfs, stale
+
+    def _dom_score(self, bar: pd.Timestamp) -> tuple[float | None, str]:
+        if not self.gp["dominance_filter"]:
+            return None, "-"
+        try:
+            dom = self.dom.history(n_bars=400)
+            if len(dom) <= self.cfg.dominance.ema_slow + 10 or dom.index[-1] < bar - pd.Timedelta(hours=2):
+                log.warning("Data dominance kosong/basi -> grid baru ditahan")
+                return None, "data USDT.D basi"
+            f = dominance_features(dom, self.cfg).iloc[-1]
+            return float(f["regime_score"]), str(f["regime"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("Dominance gagal (%s) -> grid baru ditahan", e)
+            return None, "dominance gagal"
+
+    def analyze(self, bar: pd.Timestamp):
+        t0 = time.time()
+        dfs, stale = self._data(bar)
+        score, regime = self._dom_score(bar)
+        btc_ind = dfs["BTC"]
+        bsma = gs.btc_sma(btc_ind, self.gp)
+        btc_close, btc_sma_v = float(btc_ind["close"].iloc[-1]), float(bsma.iloc[-1]) if len(bsma) else float("nan")
+        rows = {}
+        for c in self.coins:
+            if c in stale:
+                self.status[c] = {"why": "candle terbaru belum ada"}
+                continue
+            ind = gs.indicators(dfs[c], self.gp)
+            r = ind.iloc[-1].to_dict()
+            last = dfs[c].iloc[-1]
+            st = gs.evaluate(r, btc_close, btc_sma_v, score, self.gp)
+            st.update({"close": float(last["close"]), "low": float(last["low"]), "high": float(last["high"]),
+                       "atrp": _f(r.get("atrp"), float("nan"))})
+            self.status[c] = st
+            rows[c] = st
+        # 1) tutup grid yang syaratnya gagal
+        for c, g in list(self.grids.items()):
+            st = rows.get(c)
+            if not st or g.get("state") != "running":
+                continue
+            why = gs.exit_reason(g, st["close"], st["low"], st["high"], st)
+            if why:
+                log.info("%s: tutup grid %s (%s)", c, g["side"], why)
+                self._stop(c, why)
+        # 2) buka grid baru
+        opened = []
+        if STOP_FILE.exists():
+            log.info("File STOP_FUTURES ada -> tidak membuka grid baru")
+        else:
+            cands = [(c, "long" if rows[c]["ent_long"] else "short") for c in self.coins
+                     if c in rows and c not in self.grids and c not in self.foreign
+                     and (rows[c]["ent_long"] or rows[c]["ent_short"])]
+            for c, side in cands:
+                ok = self._open(c, side, rows[c], regime)
+                if ok:
+                    opened.append(c)
+        self._heartbeat("analyze")
+        self._report(bar, score, regime, btc_close, btc_sma_v, opened)
+        log.info("Analisa grid selesai %.1f dtk", time.time() - t0)
+
+    def _alloc(self) -> float:
+        """Modal (margin) grid baru: dibagi rata ke koin yang belum punya grid, dari saldo bebas
+        dikurangi cadangan (100 - equity_use_pct)% ekuitas. Semua dalam persen saldo, tidak ada angka tetap."""
+        free, eq = self.balance()
+        reserve = eq * (1 - float(self.gp["equity_use_pct"]) / 100)
+        slots = max(1, len([c for c in self.coins if c not in self.grids and c not in self.foreign]))
+        return max(0.0, (free - reserve) / slots)
+
+    def _open(self, coin: str, side: str, st: dict, regime: str) -> bool:
+        sym, inst = self.syms[coin], self.inst[coin]
+        alloc = self._alloc()
+        if alloc < float(self.gp["min_investment_usdt"]):
+            log.info("%s: modal grid %.2f < minimum %.2f -> lewati", coin, alloc, self.gp["min_investment_usdt"])
+            return False
+        try:
+            price = float(self.md.last_prices([sym]).get(sym) or st["close"])
+        except Exception:  # noqa: BLE001
+            price = st["close"]
+        lo, hi, n = gs.plan_range(price, st["atrp"], self.gp)
+        ex = self.broker.ex
+        lo_s, hi_s = ex.price_to_precision(sym, lo), ex.price_to_precision(sym, hi)
+        mx = self.api.max_grid_qty(inst, lo_s, hi_s, self.lev)
+        if mx:
+            n = min(n, mx)
+        sl = lo * 0.998 if side == "long" else hi * 1.002
+        sl_s = ex.price_to_precision(sym, sl)
+        sz_s = f"{math.floor(alloc * 100) / 100:.2f}"
+        try:
+            aid = self.api.place(inst, side, lo_s, hi_s, n, sz_s, self.lev, sl_s)
+        except ccxt.NetworkError as e:
+            # respons hilang: cek apakah grid ternyata sudah dibuat (jangan sampai dobel)
+            log.warning("%s: koneksi putus saat membuka grid (%s) -> cek daftar grid aktif", coin, e)
+            time.sleep(3)
+            self._refresh_live()
+            ours = {g["algo_id"] for g in self.grids.values()}
+            new = [a for a, d in self.live.items() if str(d.get("instId")) == inst and a not in ours]
+            if not new:
+                return False
+            aid = new[0]
+        except Exception as e:  # noqa: BLE001
+            log.error("%s: buka grid %s DITOLAK OKX: %s", coin, side, e)
+            self.notify.send(f"⚠ {coin}: buka GRID {side.upper()} ditolak OKX: {str(e)[:250]}")
+            return False
+        self.grids[coin] = {"algo_id": aid, "inst_id": inst, "side": side, "lo": float(lo_s), "hi": float(hi_s),
+                            "n": n, "sz": float(sz_s), "sl": float(sl_s), "start_px": price,
+                            "start_ts": time.time(), "regime": regime, "state": "running"}
+        self._save()
+        w = (float(hi_s) / price - 1) * 100
+        self.notify.send(
+            f"GRID {side.upper()} {coin} DIBUKA ({self.lev}x)\n"
+            f"harga {price:.6g} | range {lo_s} – {hi_s} (±{w:.1f}%) | {n} grid geometrik (~{self.gp['step_pct']}%/grid)\n"
+            f"modal {float(sz_s):,.2f} {self.cfg.quote} (nilai posisi maks ~{float(sz_s) * self.lev:,.0f}) | "
+            f"stop-loss server {sl_s} | kondisi {regime}")
+        console.event("BUY" if side == "long" else "SELL", sym,
+                      f"GRID {side.upper()} {self.lev}x · {lo_s}–{hi_s} · {n} grid · modal {float(sz_s):,.2f}")
+        return True
+
+    # ------------------------------------------------------------------ laporan
+    def _report(self, bar, score, regime, btc_close, btc_sma_v, opened):
+        free, eq = self.balance()
+        summ = self.store.trade_summary()
+        lines = [f"⏱ GRID FUTURES {self.lev}x | {_wib(bar + pd.Timedelta(hours=1))}",
+                 f"Akun: {eq:,.2f} {self.cfg.quote} (bebas {free:,.2f}) | grid aktif {len(self.grids)}/{len(self.coins)}",
+                 f"BTC {btc_close:,.1f} vs rata-rata 100 hari {btc_sma_v:,.1f} -> "
+                 f"{'DI ATAS (boleh grid long)' if btc_close > btc_sma_v else 'DI BAWAH (boleh grid short)'}",
+                 f"Dominance: {regime}" + (f" (skor {score:+.0f})" if score is not None else ""), ""]
+        for c in self.coins:
+            g = self.grids.get(c)
+            if g:
+                d = g.get("last") or {}
+                tag = " (baru)" if c in opened else (" (menutup...)" if g.get("state") == "stopping" else "")
+                lines.append(f"• {c:<4} GRID {g['side'].upper()}{tag} {g['lo']:.6g}–{g['hi']:.6g} | "
+                             f"PnL {_f(d.get('totalPnl')):+.2f} (grid {_f(d.get('gridProfit')):+.2f} / "
+                             f"mengambang {_f(d.get('floatProfit')):+.2f}) | TP {int(_f(d.get('arbitrageNum')))}x"
+                             + (f" | likuidasi {_f(d.get('liqPx')):.6g}" if _f(d.get("liqPx")) else ""))
+            elif c in self.foreign:
+                lines.append(f"• {c:<4} ada grid manual di OKX -> tidak disentuh")
+            else:
+                lines.append(f"• {c:<4} {self.status.get(c, {}).get('why', '-')}")
+        lines.append(f"\nStat: hari ini {summ['today_pnl']:+.2f} | total {summ['realized_pnl']:+.2f} {self.cfg.quote} "
+                     f"({summ['trades']} grid selesai)")
+        self.notify.send("\n".join(lines))
+
+    def _banner(self, free: float, eq: float):
+        gp = self.gp
+        mode = okx_mode_label(self.cfg)
+        print("\n".join([
+            console.c("═" * console.W, "d"),
+            f" {console.c('OKX GRID FUTURES BOT (LONG & SHORT IKUT TREN)', 'b')}   mode "
+            f"{console.c(mode, 'y' if okx_demo(self.cfg) else 'r', 'b')}   leverage {self.lev}x",
+            f" Ekuitas    : {eq:,.2f} {self.cfg.quote} (bebas {free:,.2f}) · dipakai {gp['equity_use_pct']:g}% · "
+            f"dibagi rata ke koin kosong",
+            f" Koin       : {', '.join(self.coins)} · grid aktif {len(self.grids)}"
+            + (f" · grid manual (tidak disentuh): {', '.join(sorted(self.foreign))}" if self.foreign else ""),
+            f" Long       : {'AKTIF' if gp['long'] else 'mati'} · Short: {'AKTIF' if gp['short'] else 'mati'} · "
+            f"filter USDT.D: {'AKTIF' if gp['dominance_filter'] else 'mati'}",
+            f" Range      : ±{gp['range_atr_days']:g}x ATR harian ({gp['min_range_pct']:g}–{gp['max_range_pct']:g}%) · "
+            f"jarak {gp['step_pct']:g}%/grid geometrik · stop-loss di batas range (server OKX)",
+            " " + (console.c("UANG VIRTUAL (OKX DEMO)", "y", "b") if okx_demo(self.cfg)
+                   else console.c("UANG ASLI · CONTRACT GRID", "r", "b")),
+            console.c("═" * console.W, "d"),
+        ]))

@@ -341,3 +341,34 @@ futures:
     host: 127.0.0.1
     port: 8788                # buka http://127.0.0.1:8788 (terpisah dari Spot 8787)
     password: ""
+
+# =====================================================================
+#  GRID FUTURES (contract grid bawaan OKX) - MENGGANTIKAN bot futures tren
+# =====================================================================
+# enabled: true -> `python main.py futures-run` (service okx-futures) menjalankan GRID BOT, bukan bot futures
+#                  tren di atas. false -> kembali ke bot futures tren. Database terpisah: data/state_grid(_demo).db
+# Aturan (bot/grid_strategy.py), riset 4 tahun 2022-12..2026-12, data 1H, fee + funding:
+#   GRID LONG : BTC > rata-rata 100 hari & koin > rata-rata 50 hari & 1H naik (EMA20>EMA50) & USDT.D turun
+#   GRID SHORT: kebalikannya. Range otomatis dari volatilitas; ditutup saat tren besar berbalik / keluar range.
+#   long+short 2x: +227% (DD -33%) · 3x: +440% (DD -46%) · 4x: +737% (DD -56%)
+#   5x: +1113% (DD -65%, satu grid short SOL sempat tersisa 2% margin = hampir likuidasi) -> EKSTREM, untuk demo.
+grid:
+  enabled: true
+  coins: [BTC, ETH, SOL, BNB, XRP]
+  leverage: 5               # 2 = paling aman · 3 = seimbang · 5 = ekstrem (tes demo)
+  long: true
+  short: true
+  equity_use_pct: 90        # modal dipakai (sisanya cadangan), dibagi rata ke koin yang belum punya grid
+  dominance_filter: true    # long hanya saat USDT.D turun, short hanya saat USDT.D naik
+  btc_sma_hours: 2400       # ~100 hari
+  coin_sma_hours: 1200      # ~50 hari
+  ema_fast: 20
+  ema_slow: 50
+  atr_hours: 14
+  range_atr_days: 8.0       # setengah lebar range = 8 x ATR harian
+  min_range_pct: 5.0
+  max_range_pct: 35.0
+  step_pct: 1.2             # jarak antar level grid (geometrik)
+  max_grids_per_coin: 200
+  min_investment_usdt: 10   # batas bawah modal per grid (di bawah ini tidak dibuka)
+  history_days: 110         # candle 1H yang diambil (rata-rata 100 hari butuh >= 100 hari)

@@ -19,17 +19,25 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _demo() -> bool:
-    """okx.demo di config.yaml -> bot memakai database demo terpisah."""
+def _cfg() -> dict:
     try:
         import yaml
-        cfg = yaml.safe_load(open(ROOT / "config.yaml", encoding="utf-8")) or {}
-        return bool((cfg.get("okx") or {}).get("demo", False))
+        return yaml.safe_load(open(ROOT / "config.yaml", encoding="utf-8")) or {}
     except Exception:  # noqa: BLE001
-        return False
+        return {}
 
 
-STATE = ROOT / "data" / ("state_futures_demo.db" if _demo() else "state_futures.db")
+def _demo() -> bool:
+    """okx.demo di config.yaml -> bot memakai database demo terpisah."""
+    return bool((_cfg().get("okx") or {}).get("demo", False))
+
+
+def _grid() -> bool:
+    """grid.enabled -> service okx-futures menjalankan bot grid (database state_grid*.db)."""
+    return bool((_cfg().get("grid") or {}).get("enabled", False))
+
+
+STATE = ROOT / "data" / (("state_grid" if _grid() else "state_futures") + ("_demo" if _demo() else "") + ".db")
 MARK = ROOT / "data" / "watchdog_marks.json"
 
 

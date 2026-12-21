@@ -237,6 +237,9 @@ def cmd_futures_backtest(cfg, args):
 
 
 def cmd_futures_run(cfg, args):
+    from bot.grid_strategy import grid_enabled, grid_params
+    if grid_enabled(cfg):
+        return _run_grid(cfg, args, grid_params(cfg))
     from bot.futures_live import FuturesBot
     if not args.yes:
         ans = input(f"MODE FUTURES {okx_mode_label(cfg)} (ISOLATED {cfg.futures.risk.leverage}x) = "
@@ -256,6 +259,89 @@ def cmd_futures_run(cfg, args):
         bot.run()
     except KeyboardInterrupt:
         print("\nBot Futures dihentikan. Posisi & server SL di OKX tetap aktif.")
+
+
+def _run_grid(cfg, args, gp):
+    from bot.grid_bot import GridBot
+    if not args.yes:
+        ans = input(f"MODE GRID FUTURES {okx_mode_label(cfg)} ({gp['leverage']}x) = "
+                    f"{'UANG VIRTUAL (OKX Demo)' if okx_demo(cfg) else 'UANG ASLI'}. Ketik 'GRID' untuk lanjut: ")
+        if ans.strip() != "GRID":
+            sys.exit("Dibatalkan.")
+    _single_instance_lock("futures")      # lock yang sama: bot futures tren & grid tidak boleh jalan bersamaan
+    bot = GridBot(cfg)
+    try:
+        bot.run()
+    except KeyboardInterrupt:
+        print("\nGrid Bot dihentikan. Grid & stop-loss tetap jalan di server OKX.")
+
+
+def cmd_grid_check(cfg, args):
+    """Cek koneksi & rencana grid saat ini TANPA membuka/menutup apa pun."""
+    import math
+    from bot import grid_strategy as gs
+    from bot.grid_bot import GridApi
+    from bot.futures_exchange import FuturesMarketData, OkxFuturesBroker
+    from bot.dominance import DominanceFeed, dominance_features
+    gp = gs.grid_params(cfg)
+    print(f"\nPEMERIKSAAN GRID FUTURES · mode {okx_mode_label(cfg)} · {gp['leverage']}x · "
+          f"grid.enabled={gp['enabled']} · koin {', '.join(gp['coins'])}\n")
+    b = OkxFuturesBroker(cfg, require_futures_acct=True)
+    api = GridApi(b.ex)
+    pend = api.pending()
+    print(f" [OK] API grid OKX terjangkau · contract grid aktif di akun: {len(pend)}")
+    for d in pend:
+        print(f"      - {d.get('instId')} {d.get('direction')} algoId {d.get('algoId')} PnL {d.get('totalPnl')}")
+    data = b.ex.private_get_account_balance({"ccy": cfg.quote})["data"]
+    free = next((float(x.get("availBal") or 0) for x in (data[0].get("details", []) if data else [])
+                 if x.get("ccy") == cfg.quote), 0.0)
+    print(f" [OK] saldo {cfg.quote} bebas: {free:,.2f}")
+    md = FuturesMarketData()
+    dom = DominanceFeed(cfg).history(n_bars=400)
+    f = dominance_features(dom, cfg).iloc[-1]
+    score = float(f["regime_score"])
+    print(f" [OK] dominance: {f['regime']} (skor {score:+.0f}) · data terakhir {dom.index[-1]:%d %b %H:%M} UTC")
+    btc = md.ohlcv_history(gs.swap_symbol("BTC", cfg.quote), int(gp["history_days"]))
+    bs = gs.btc_sma(btc, gp)
+    bc, bv = float(btc["close"].iloc[-1]), float(bs.iloc[-1])
+    print(f" [OK] BTC {bc:,.1f} vs rata-rata 100 hari {bv:,.1f} ({len(btc)} candle 1H)\n")
+    n_coins = len(gp["coins"])
+    for coin in gp["coins"]:
+        sym = gs.swap_symbol(coin, cfg.quote)
+        if sym not in b.ex.markets:
+            print(f" {coin:<4} TIDAK tersedia di akun ini")
+            continue
+        df = btc if coin == "BTC" else md.ohlcv_history(sym, int(gp["history_days"]))
+        ind = gs.indicators(df, gp).iloc[-1].to_dict()
+        st = gs.evaluate(ind, bc, bv, score, gp)
+        lo, hi, n = gs.plan_range(float(ind["close"]), float(ind["atrp"]), gp)
+        inst = b.ex.market(sym)["id"]
+        lo_s, hi_s = b.ex.price_to_precision(sym, lo), b.ex.price_to_precision(sym, hi)
+        mx = api.max_grid_qty(inst, lo_s, hi_s, int(gp["leverage"]))
+        sz = math.floor(free * float(gp["equity_use_pct"]) / 100 / n_coins * 100) / 100
+        print(f" {coin:<4} {st['why']}\n      rencana: range {lo_s}–{hi_s} · {min(n, mx or n)} grid (maks OKX {mx}) · "
+              f"modal ~{sz:,.2f} {cfg.quote}")
+    print("\nTidak ada order yang dibuat. Bot membuka grid hanya di candle 1H berikutnya jika ada SINYAL.")
+
+
+def cmd_grid_status(cfg, args):
+    from bot.config import grid_store_name
+    from bot.state import Store
+    st = Store(grid_store_name(cfg))
+    grids = st.get("grids", {}) or {}
+    print(f"\nGRID FUTURES {okx_mode_label(cfg)} | grid aktif: {len(grids)}")
+    for c, g in grids.items():
+        d = g.get("last") or {}
+        print(f"  {c:<4} {g['side'].upper():<5} {g['lo']:.6g}–{g['hi']:.6g} {g['n']} grid modal {g['sz']:.2f} "
+              f"PnL {float(d.get('totalPnl') or 0):+.2f} (grid {float(d.get('gridProfit') or 0):+.2f} / "
+              f"mengambang {float(d.get('floatProfit') or 0):+.2f}) TP {d.get('arbitrageNum', 0)}x state {g.get('state')}")
+    tr = st.trades(args.n)
+    if tr:
+        df = pd.DataFrame(tr)[["symbol", "side", "entry_time", "exit_time", "cost", "pnl", "pnl_pct", "bars",
+                               "entry_score", "reason"]].rename(columns={"cost": "modal", "bars": "jam",
+                                                                          "entry_score": "TP"})
+        print(f"\n{len(df)} grid selesai | total PnL {df.pnl.sum():+.2f} | untung {(df.pnl > 0).mean() * 100:.0f}%")
+        print(df.round(3).to_string(index=False))
 
 
 def cmd_futures_dashboard(cfg, args):
@@ -305,6 +391,8 @@ def main():
     fr = sub.add_parser("futures-run"); fr.add_argument("--yes", action="store_true")
     fst = sub.add_parser("futures-status"); fst.add_argument("-n", type=int, default=30)
     sub.add_parser("futures-dashboard")
+    sub.add_parser("grid-check")
+    gst = sub.add_parser("grid-status"); gst.add_argument("-n", type=int, default=30)
     args = ap.parse_args()
 
     cfg = load_config(args.config) if args.config else load_config()
@@ -315,6 +403,7 @@ def main():
         "futures-check": cmd_futures_check, "futures-scan": cmd_futures_scan,
         "futures-backtest": cmd_futures_backtest, "futures-run": cmd_futures_run,
         "futures-status": cmd_futures_status, "futures-dashboard": cmd_futures_dashboard,
+        "grid-check": cmd_grid_check, "grid-status": cmd_grid_status,
     }[args.cmd](cfg, args)
 
 
