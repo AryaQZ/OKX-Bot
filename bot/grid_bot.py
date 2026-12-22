@@ -270,7 +270,7 @@ class GridBot:
                 self._finalize(coin, g.get("stop_reason") or "okx_stop")
                 continue
             g["last"] = {k: d.get(k) for k in ("totalPnl", "gridProfit", "floatProfit", "pnlRatio", "arbitrageNum",
-                                               "liqPx", "state", "investment")}
+                                               "liqPx", "state", "investment", "fee", "fundingFee")}
             if g.get("state") == "stopping" and time.time() - g.get("stop_ts", 0) > 600:
                 log.warning("%s: grid belum berhenti 10 menit setelah perintah stop -> kirim ulang", coin)
                 self._stop(coin, g.get("stop_reason") or "manual")
@@ -352,7 +352,9 @@ class GridBot:
                 f"  PnL {pnl:+.2f} USDT ({pnl / sz * 100 if sz else 0:+.1f}% modal) | grid {_f(d.get('gridProfit')):+.2f} / "
                 f"mengambang {_f(d.get('floatProfit')):+.2f} | TP {int(_f(d.get('arbitrageNum')))}x\n"
                 f"  stop-loss {g['sl']:.6g} ({d_sl:+.1f}%){liq_txt}")
-        lines.append(f"Total PnL grid aktif: {total:+.2f} USDT")
+        a = self._active_sum()
+        lines.append(f"Total PnL grid aktif: {total:+.2f} {self.cfg.quote} | TP total {a['tp']}x = {a['grid']:+.2f} "
+                     f"| mengambang {a['float']:+.2f}")
         self.notify.send("\n".join(lines))
 
     def _finalize(self, coin: str, reason: str):
@@ -555,9 +557,26 @@ class GridBot:
                 lines.append(f"• {c:<4} ada grid manual di OKX -> tidak disentuh")
             else:
                 lines.append(f"• {c:<4} {self.status.get(c, {}).get('why', '-')}")
-        lines.append(f"\nStat: hari ini {summ['today_pnl']:+.2f} | total {summ['realized_pnl']:+.2f} {self.cfg.quote} "
-                     f"({summ['trades']} grid selesai)")
+        a = self._active_sum()
+        q = self.cfg.quote
+        lines.append("")
+        if self.grids:
+            lines.append(f"Grid aktif: PnL {a['pnl']:+.2f} {q} = dari TP {a['grid']:+.2f} ({a['tp']}x TP) "
+                         f"+ mengambang {a['float']:+.2f}")
+            lines.append(f"  biaya transaksi {a['fee']:+.2f} | funding {a['funding']:+.2f}")
+        lines.append(f"Grid selesai: hari ini {summ['today_pnl']:+.2f} | total {summ['realized_pnl']:+.2f} {q} "
+                     f"({summ['trades']} grid ditutup)")
         self.notify.send("\n".join(lines))
+
+    def _active_sum(self) -> dict:
+        """Jumlah PnL / TP / biaya / funding semua grid yang masih jalan (data OKX terakhir)."""
+        out = {"pnl": 0.0, "grid": 0.0, "float": 0.0, "fee": 0.0, "funding": 0.0, "tp": 0}
+        for g in self.grids.values():
+            d = g.get("last") or {}
+            out["pnl"] += _f(d.get("totalPnl")); out["grid"] += _f(d.get("gridProfit"))
+            out["float"] += _f(d.get("floatProfit")); out["fee"] += _f(d.get("fee"))
+            out["funding"] += _f(d.get("fundingFee")); out["tp"] += int(_f(d.get("arbitrageNum")))
+        return out
 
     def _banner(self, free: float, eq: float):
         gp = self.gp
