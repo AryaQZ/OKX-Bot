@@ -305,7 +305,9 @@ def cmd_grid_check(cfg, args):
     bs = gs.btc_sma(btc, gp)
     bc, bv = float(btc["close"].iloc[-1]), float(bs.iloc[-1])
     print(f" [OK] BTC {bc:,.1f} vs rata-rata 100 hari {bv:,.1f} ({len(btc)} candle 1H)\n")
-    n_coins = len(gp["coins"])
+    n_coins = min(len(gp["coins"]), int(gp.get("max_active_grids") or len(gp["coins"])))
+    if n_coins < len(gp["coins"]):
+        print(f" SCANNER: maks {n_coins} grid aktif · prioritas {' → '.join(gp['coins'])}\n")
     for coin in gp["coins"]:
         sym = gs.swap_symbol(coin, cfg.quote)
         if sym not in b.ex.markets:
@@ -319,8 +321,14 @@ def cmd_grid_check(cfg, args):
         lo_s, hi_s = b.ex.price_to_precision(sym, lo), b.ex.price_to_precision(sym, hi)
         mx = api.max_grid_qty(inst, lo_s, hi_s, int(gp.get("okx_lever") or gp["leverage"]))
         sz = math.floor(free * float(gp["equity_use_pct"]) / 100 / n_coins * 100) / 100
+        side = "short" if st.get("gate_short") and not st.get("gate_long") else "long"
+        try:
+            need = api.min_investment(inst, side, lo_s, hi_s, min(n, mx or n), int(gp.get("okx_lever") or gp["leverage"]))
+        except Exception as e:  # noqa: BLE001
+            need = None
+            print(f"      (modal minimum OKX belum bisa dicek: {str(e)[:120]})")
         print(f" {coin:<4} {st['why']}\n      rencana: range {lo_s}–{hi_s} · {min(n, mx or n)} grid (maks OKX {mx}) · "
-              f"modal ~{sz:,.2f} {cfg.quote}")
+              f"modal ~{sz:,.2f} {cfg.quote}" + (f" · minimum OKX {need:,.2f}" if need else ""))
     print("\nTidak ada order yang dibuat. Bot membuka grid hanya di candle 1H berikutnya jika ada SINYAL.")
 
 

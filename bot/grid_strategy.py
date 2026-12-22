@@ -41,6 +41,7 @@ DEFAULTS = {
     "history_days": 110,
     "liq_guard_pct": 5.0,
     "okx_lever": None,
+    "max_active_grids": None,
 }
 
 

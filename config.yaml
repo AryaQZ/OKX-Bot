@@ -354,7 +354,9 @@ futures:
 #   5x: +1113% (DD -65%, satu grid short SOL sempat tersisa 2% margin = hampir likuidasi) -> EKSTREM, untuk demo.
 grid:
   enabled: true
-  coins: [BTC, ETH, SOL, BNB, XRP]
+  coins: [ETH, BTC, BNB, SOL, XRP]   # urutan = PRIORITAS scanner (koin besar dulu)
+  max_active_grids: 1       # SCANNER: 1 grid aktif, modal penuh ke koin bersinyal pertama di urutan di atas.
+                            # Uji 4 thn 5x: +5555% DD -54% (vs 5 grid sekaligus +1067% DD -68%). Kosongkan = 1 grid/koin
   leverage: 5               # 2 = paling aman · 3 = seimbang · 5 = ekstrem (tes demo)
   okx_lever: 7              # lever yang dikirim ke OKX: OKX hanya memasang ~71% posisi (cek 22 Des: 1.77x modal
                             # pada lever 5 vs backtest 2.5x) -> 7 = ukuran posisi sama dengan backtest 5x

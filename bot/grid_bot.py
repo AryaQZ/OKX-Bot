@@ -124,6 +124,17 @@ class GridApi:
         data = r.get("data") or []
         return data[0] if data else None
 
+    def min_investment(self, inst_id: str, side: str, lo: str, hi: str, n: int, lev: int) -> float | None:
+        """Modal minimum OKX untuk grid ini (USDT); None jika tidak bisa dihitung."""
+        r = retry(self.ex.private_post_tradingbot_grid_min_investment, {
+            "instId": inst_id, "algoOrdType": ALGO, "maxPx": hi, "minPx": lo, "gridNum": str(n), "runType": "2",
+            "direction": side, "lever": str(lev), "basePos": True})
+        data = r.get("data") or []
+        try:
+            return float(data[0]["minInvestmentData"][0]["amt"])
+        except (IndexError, KeyError, TypeError, ValueError):
+            return None
+
     def live_orders(self, algo_id: str) -> list[dict]:
         """Order grid yang masih antri (belum terisi), maks 100 per halaman."""
         out, after = [], ""
@@ -150,6 +161,8 @@ class GridBot:
         # backtest 2.5x). okx_lever dinaikkan supaya ukuran posisi sama dengan backtest `leverage`.
         self.okx_lever = int(self.gp.get("okx_lever") or self.lev)
         self.coins = [c.upper() for c in self.gp["coins"]]
+        # scanner: maks grid aktif sekaligus; urutan grid.coins = prioritas (koin besar dulu). None = 1 grid per koin.
+        self.max_active = int(self.gp.get("max_active_grids") or 0) or len(self.coins)
         self.syms = {c: gs.swap_symbol(c, cfg.quote) for c in self.coins}
         self._stop_reason = ""
         self._err_streak = 0
@@ -219,7 +232,7 @@ class GridBot:
             f"Leverage {self.lev}x{self._lever_note()}\n"
             f"Saldo {eq:,.2f} {self.cfg.quote}\n"
             f"Bebas {free:,.2f} {self.cfg.quote}\n"
-            f"Grid aktif {len(self.grids)}/{len(self.coins)} · {', '.join(self.coins)}")
+            f"Grid aktif {len(self.grids)}/{self.max_active} · {self._coins_txt()}")
         log.warning("MODE GRID FUTURES %s (%sx) - %s. Ctrl+C untuk berhenti.", okx_mode_label(self.cfg), self.lev,
                     "UANG VIRTUAL (OKX Demo)" if okx_demo(self.cfg) else "UANG ASLI")
         self._install_signal_handlers()
@@ -539,6 +552,9 @@ class GridBot:
                      if c in rows and c not in self.grids and c not in self.foreign
                      and (rows[c]["ent_long"] or rows[c]["ent_short"])]
             for c, side in cands:
+                if len(self.grids) >= self.max_active:      # slot penuh (grid yang sedang ditutup ikut dihitung)
+                    self.status[c]["why"] = f"{rows[c]['why']} · slot penuh"
+                    continue
                 ok = self._open(c, side, rows[c], regime)
                 if ok:
                     opened.append(c)
@@ -551,7 +567,10 @@ class GridBot:
         dikurangi cadangan (100 - equity_use_pct)% ekuitas. Semua dalam persen saldo, tidak ada angka tetap."""
         free, eq = self.balance()
         reserve = eq * (1 - float(self.gp["equity_use_pct"]) / 100)
-        slots = max(1, len([c for c in self.coins if c not in self.grids and c not in self.foreign]))
+        if self.max_active < len(self.coins):
+            slots = max(1, self.max_active - len(self.grids))
+        else:
+            slots = max(1, len([c for c in self.coins if c not in self.grids and c not in self.foreign]))
         return max(0.0, (free - reserve) / slots)
 
     def _open(self, coin: str, side: str, st: dict, regime: str) -> bool:
@@ -573,6 +592,15 @@ class GridBot:
         sl = lo * 0.998 if side == "long" else hi * 1.002
         sl_s = ex.price_to_precision(sym, sl)
         sz_s = f"{math.floor(alloc * 100) / 100:.2f}"
+        try:
+            need = self.api.min_investment(inst, side, lo_s, hi_s, n, self.okx_lever)
+        except Exception as e:  # noqa: BLE001  (gagal hitung -> biarkan OKX yang memutuskan)
+            log.warning("%s: modal minimum OKX belum bisa dicek (%s)", coin, e)
+            need = None
+        if need and float(sz_s) < need:
+            log.info("%s: modal %.2f < minimum OKX %.2f -> lewati, coba koin berikutnya", coin, float(sz_s), need)
+            self.status.setdefault(coin, {})["why"] = f"modal kurang (min {need:,.0f} {self.cfg.quote})"
+            return False
         try:
             aid = self.api.place(inst, side, lo_s, hi_s, n, sz_s, self.okx_lever, sl_s)
         except ccxt.NetworkError as e:
@@ -618,7 +646,7 @@ class GridBot:
                  LINE,
                  f"💼 Saldo {eq:,.2f} {q}",
                  f"Bebas {free:,.2f} {q}",
-                 f"Grid aktif {len(self.grids)}/{len(self.coins)}",
+                 f"Grid aktif {len(self.grids)}/{self.max_active}",
                  "",
                  "🧭 Pasar",
                  f"BTC {_px(btc_close)} · rata² 100hr {_px(btc_sma_v)}",
@@ -654,6 +682,11 @@ class GridBot:
                   f"Hari ini {_m(summ['today_pnl'])} {q}",
                   f"Total {_m(summ['realized_pnl'])} {q}"]
         self.notify.send("\n".join(lines))
+
+    def _coins_txt(self) -> str:
+        if self.max_active < len(self.coins):
+            return "prioritas " + " → ".join(self.coins)
+        return ", ".join(self.coins)
 
     def _lever_note(self) -> str:
         return f", lever OKX {self.okx_lever}" if self.okx_lever != self.lev else ""
@@ -709,8 +742,9 @@ class GridBot:
             f" {console.c('OKX GRID FUTURES BOT (LONG & SHORT IKUT TREN)', 'b')}   mode "
             f"{console.c(mode, 'y' if okx_demo(self.cfg) else 'r', 'b')}   leverage {self.lev}x{self._lever_note()}",
             f" Ekuitas    : {eq:,.2f} {self.cfg.quote} (bebas {free:,.2f}) · dipakai {gp['equity_use_pct']:g}% · "
-            f"dibagi rata ke koin kosong",
-            f" Koin       : {', '.join(self.coins)} · grid aktif {len(self.grids)}"
+            + ("1 grid penuh (scanner)" if self.max_active == 1 else
+               f"dibagi ke {self.max_active} grid" if self.max_active < len(self.coins) else "dibagi rata ke koin kosong"),
+            f" Koin       : {self._coins_txt()} · grid aktif {len(self.grids)}/{self.max_active}"
             + (f" · grid manual (tidak disentuh): {', '.join(sorted(self.foreign))}" if self.foreign else ""),
             f" Long       : {'AKTIF' if gp['long'] else 'mati'} · Short: {'AKTIF' if gp['short'] else 'mati'} · "
             f"filter USDT.D: {'AKTIF' if gp['dominance_filter'] else 'mati'}",
