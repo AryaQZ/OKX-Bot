@@ -85,7 +85,7 @@ def evaluate(row: dict, btc_close: float, btc_sma_v: float, dom_score: float | N
     vals = [row.get(k) for k in ("close", "ema_f", "ema_s", "atrp", "sma")] + [btc_close, btc_sma_v]
     if any(v is None or (isinstance(v, float) and math.isnan(v)) for v in vals):
         return {"gate_long": False, "gate_short": False, "ent_long": False, "ent_short": False,
-                "why": "data belum cukup (butuh ~100 hari candle 1H)"}
+                "why": "data belum cukup (butuh ~100 hari)"}
     c, ef, es, sma = float(row["close"]), float(row["ema_f"]), float(row["ema_s"]), float(row["sma"])
     gate_l = c > sma and btc_close > btc_sma_v
     gate_s = c < sma and btc_close < btc_sma_v
@@ -106,7 +106,7 @@ def evaluate(row: dict, btc_close: float, btc_sma_v: float, dom_score: float | N
     elif gate_s:
         why = "tren besar turun, tunggu " + ("1H turun" if not dn1h else "USDT.D naik")
     else:
-        why = "tren besar campur (BTC & koin beda arah vs SMA) -> tidak grid"
+        why = "tren campur (BTC & koin beda arah), tidak grid"
     return {"gate_long": bool(gate_l), "gate_short": bool(gate_s), "ent_long": ent_l, "ent_short": ent_s, "why": why}
 
 
