@@ -303,7 +303,7 @@ class GridBot:
                 self._finalize(coin, g.get("stop_reason") or "okx_stop")
                 continue
             g["last"] = {k: d.get(k) for k in ("totalPnl", "gridProfit", "floatProfit", "pnlRatio", "arbitrageNum",
-                                               "liqPx", "state", "investment", "fee", "fundingFee")}
+                                               "liqPx", "state", "investment", "fee", "fundingFee", "actualLever")}
             if g.get("state") == "stopping" and time.time() - g.get("stop_ts", 0) > 600:
                 log.warning("%s: grid belum berhenti 10 menit setelah perintah stop -> kirim ulang", coin)
                 self._stop(coin, g.get("stop_reason") or "manual")
@@ -387,6 +387,7 @@ class GridBot:
             stop_tag = " ⏳menutup" if g.get("state") == "stopping" else ""
             lines += [
                 f"{_side_icon(g['side'])} {c} {g['side'].upper()}{stop_tag}",
+                self._modal_txt(g),
                 f"{_dot(pnl)} PnL {_m(pnl)} {q} ({pnl / sz * 100 if sz else 0:+.1f}%)",
                 f"TP {int(_f(d.get('arbitrageNum')))}x = {_m(d.get('gridProfit'))} {q}",
                 f"Ngambang {_m(d.get('floatProfit'))} {q}",
@@ -396,6 +397,7 @@ class GridBot:
         a = self._active_sum()
         lines += [LINE,
                   f"💰 Total {_dot(a['pnl'])} {_m(a['pnl'])} {q}",
+                  f"Modal dipakai {a['modal']:,.2f} {q}",
                   f"TP {a['tp']}x = {_m(a['grid'])} {q}",
                   f"Ngambang {_m(a['float'])} {q}"]
         self.notify.send("\n".join(lines))
@@ -437,6 +439,7 @@ class GridBot:
             f"🏁 GRID {g['side'].upper()} {coin} SELESAI\n"
             f"{LINE}\n"
             f"Alasan: {gs.EXIT_TXT.get(reason, reason)}\n"
+            f"Modal {sz:,.2f} {self.cfg.quote}\n"
             f"Hasil {_dot(pnl)} {_m(pnl)} {self.cfg.quote} ({pnl / sz * 100 if sz else 0:+.2f}%)\n"
             f"TP {int(_f((h or last).get('arbitrageNum'), 0))}x · umur {max(0.0, end_ts - g['start_ts']) / 3600:.0f} jam")
 
@@ -609,8 +612,9 @@ class GridBot:
                 d = g.get("last") or {}
                 pnl = _f(d.get("totalPnl"))
                 tag = " 🆕" if c in opened else (" ⏳" if g.get("state") == "stopping" else "")
-                lines.append(f"{_side_icon(g['side'])} {c} {g['side'].upper()}{tag} {_dot(pnl)} {_m(pnl)} {q} · "
-                             f"TP {int(_f(d.get('arbitrageNum')))}x")
+                lines += [f"{_side_icon(g['side'])} {c} {g['side'].upper()}{tag}",
+                          f"   {self._modal_txt(g)}",
+                          f"   {_dot(pnl)} {_m(pnl)} {q} · TP {int(_f(d.get('arbitrageNum')))}x"]
             elif c in self.foreign:
                 lines.append(f"✋ {c} grid manual (tidak disentuh)")
             else:
@@ -619,6 +623,7 @@ class GridBot:
         lines += ["", LINE]
         if self.grids:
             lines += [f"💰 Grid aktif {_dot(a['pnl'])} {_m(a['pnl'])} {q}",
+                      f"Modal dipakai {a['modal']:,.2f} {q}" + (f" · posisi ~{a['pos']:,.0f} {q}" if a['pos'] else ""),
                       f"TP {a['tp']}x = {_m(a['grid'])} {q}",
                       f"Ngambang {_m(a['float'])} {q}",
                       f"Biaya {_m(a['fee'])} {q}",
@@ -632,11 +637,17 @@ class GridBot:
     def _lever_note(self) -> str:
         return f", lever OKX {self.okx_lever}" if self.okx_lever != self.lev else ""
 
+    def _modal_txt(self, g: dict) -> str:
+        """'Modal 9,732.91 USDT · posisi ~17,290' (posisi = modal x leverage nyata dari OKX)."""
+        sz = _f(g.get("sz")); lev = _f((g.get("last") or {}).get("actualLever"))
+        return f"Modal {sz:,.2f} {self.cfg.quote}" + (f" · posisi ~{sz * lev:,.0f} {self.cfg.quote}" if lev else "")
+
     def _active_sum(self) -> dict:
         """Jumlah PnL / TP / biaya / funding semua grid yang masih jalan (data OKX terakhir)."""
-        out = {"pnl": 0.0, "grid": 0.0, "float": 0.0, "fee": 0.0, "funding": 0.0, "tp": 0}
+        out = {"pnl": 0.0, "grid": 0.0, "float": 0.0, "fee": 0.0, "funding": 0.0, "tp": 0, "modal": 0.0, "pos": 0.0}
         for g in self.grids.values():
             d = g.get("last") or {}
+            out["modal"] += _f(g.get("sz")); out["pos"] += _f(g.get("sz")) * _f(d.get("actualLever"))
             out["pnl"] += _f(d.get("totalPnl")); out["grid"] += _f(d.get("gridProfit"))
             out["float"] += _f(d.get("floatProfit")); out["fee"] += _f(d.get("fee"))
             out["funding"] += _f(d.get("fundingFee")); out["tp"] += int(_f(d.get("arbitrageNum")))
