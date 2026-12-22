@@ -124,6 +124,22 @@ class GridApi:
         data = r.get("data") or []
         return data[0] if data else None
 
+    def live_orders(self, algo_id: str) -> list[dict]:
+        """Order grid yang masih antri (belum terisi), maks 100 per halaman."""
+        out, after = [], ""
+        for _ in range(3):
+            p = {"algoOrdType": ALGO, "algoId": algo_id, "type": "live", "limit": "100"}
+            if after:
+                p["after"] = after
+            data = list(retry(self.ex.private_get_tradingbot_grid_sub_orders, p).get("data") or [])
+            out += data
+            if len(data) < 100:
+                break
+            after = str(data[-1].get("ordId") or "")
+            if not after:
+                break
+        return out
+
 
 class GridBot:
     def __init__(self, cfg):
@@ -391,6 +407,8 @@ class GridBot:
                 f"{_dot(pnl)} PnL {_m(pnl)} {q} ({pnl / sz * 100 if sz else 0:+.1f}%)",
                 f"TP {int(_f(d.get('arbitrageNum')))}x = {_m(d.get('gridProfit'))} {q}",
                 f"Ngambang {_m(d.get('floatProfit'))} {q}",
+                f"Biaya order {_m(d.get('fee'))} · funding {_m(d.get('fundingFee'))}",
+                *self._queue_lines(g, self._queue(c, g)),
                 f"Harga {_px(g['start_px'])} → {_px(px)} ({move:+.2f}% {'✅' if move >= 0 else '⚠️'})",
                 f"Range {pos:.0f}% · SL {d_sl:+.1f}%" + (f" · Liq {(liq / px - 1) * 100:+.1f}%" if liq else ""),
                 ""]
@@ -399,7 +417,9 @@ class GridBot:
                   f"💰 Total {_dot(a['pnl'])} {_m(a['pnl'])} {q}",
                   f"Modal dipakai {a['modal']:,.2f} {q}",
                   f"TP {a['tp']}x = {_m(a['grid'])} {q}",
-                  f"Ngambang {_m(a['float'])} {q}"]
+                  f"Ngambang {_m(a['float'])} {q}",
+                  f"Biaya order {_m(a['fee'])} {q}",
+                  f"Funding {_m(a['funding'])} {q} ({'diterima' if a['funding'] >= 0 else 'dibayar'})"]
         self.notify.send("\n".join(lines))
 
     def _finalize(self, coin: str, reason: str):
@@ -614,7 +634,8 @@ class GridBot:
                 tag = " 🆕" if c in opened else (" ⏳" if g.get("state") == "stopping" else "")
                 lines += [f"{_side_icon(g['side'])} {c} {g['side'].upper()}{tag}",
                           f"   {self._modal_txt(g)}",
-                          f"   {_dot(pnl)} {_m(pnl)} {q} · TP {int(_f(d.get('arbitrageNum')))}x"]
+                          f"   {_dot(pnl)} {_m(pnl)} {q} · TP {int(_f(d.get('arbitrageNum')))}x",
+                          *self._queue_lines(g, self._queue(c, g), "   ")]
             elif c in self.foreign:
                 lines.append(f"✋ {c} grid manual (tidak disentuh)")
             else:
@@ -626,8 +647,8 @@ class GridBot:
                       f"Modal dipakai {a['modal']:,.2f} {q}" + (f" · posisi ~{a['pos']:,.0f} {q}" if a['pos'] else ""),
                       f"TP {a['tp']}x = {_m(a['grid'])} {q}",
                       f"Ngambang {_m(a['float'])} {q}",
-                      f"Biaya {_m(a['fee'])} {q}",
-                      f"Funding {_m(a['funding'])} {q}",
+                      f"Biaya order {_m(a['fee'])} {q}",
+                      f"Funding {_m(a['funding'])} {q} ({'diterima' if a['funding'] >= 0 else 'dibayar'})",
                       ""]
         lines += [f"🏁 Grid ditutup: {summ['trades']}",
                   f"Hari ini {_m(summ['today_pnl'])} {q}",
@@ -636,6 +657,33 @@ class GridBot:
 
     def _lever_note(self) -> str:
         return f", lever OKX {self.okx_lever}" if self.okx_lever != self.lev else ""
+
+    def _queue(self, coin: str, g: dict) -> dict | None:
+        """Ringkas order antri: TP (beli utk short / jual utk long) & tambah posisi (sebaliknya)."""
+        try:
+            orders = self.api.live_orders(g["algo_id"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: order antri grid belum bisa diambil (%s)", coin, e)
+            return None
+        try:
+            cv = float(self.broker.ex.market(self.syms[coin]).get("contractSize") or 1.0)
+        except Exception:  # noqa: BLE001
+            cv = 1.0
+        side_tp = "buy" if g["side"] == "short" else "sell"
+        out = {"tp_n": 0, "tp_usd": 0.0, "add_n": 0, "add_usd": 0.0}
+        for o in orders:
+            usd = _f(o.get("sz")) * _f(o.get("ctVal"), cv) * _f(o.get("px"))
+            k = "tp" if str(o.get("side")).lower() == side_tp else "add"
+            out[f"{k}_n"] += 1; out[f"{k}_usd"] += usd
+        return out
+
+    def _queue_lines(self, g: dict, qd: dict | None, indent: str = "") -> list[str]:
+        if not qd:
+            return []
+        q = self.cfg.quote
+        tp_w, add_w = ("beli", "jual") if g["side"] == "short" else ("jual", "beli")
+        return [f"{indent}⏳ Antri TP {qd['tp_n']} {tp_w} · ~{qd['tp_usd']:,.0f} {q}",
+                f"{indent}➕ Antri tambah {qd['add_n']} {add_w} · ~{qd['add_usd']:,.0f} {q}"]
 
     def _modal_txt(self, g: dict) -> str:
         """'Modal 9,732.91 USDT · posisi ~17,290' (posisi = modal x leverage nyata dari OKX)."""
