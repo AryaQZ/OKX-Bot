@@ -202,7 +202,7 @@ class GridBot:
             f"▶️ GRID BOT START · {okx_mode_label(self.cfg)}\n"
             f"Leverage {self.lev}x{self._lever_note()}\n"
             f"Saldo {eq:,.2f} {self.cfg.quote}\n"
-            f"Bebas {free:,.2f}\n"
+            f"Bebas {free:,.2f} {self.cfg.quote}\n"
             f"Grid aktif {len(self.grids)}/{len(self.coins)} · {', '.join(self.coins)}")
         log.warning("MODE GRID FUTURES %s (%sx) - %s. Ctrl+C untuk berhenti.", okx_mode_label(self.cfg), self.lev,
                     "UANG VIRTUAL (OKX Demo)" if okx_demo(self.cfg) else "UANG ASLI")
@@ -387,16 +387,17 @@ class GridBot:
             stop_tag = " ⏳menutup" if g.get("state") == "stopping" else ""
             lines += [
                 f"{_side_icon(g['side'])} {c} {g['side'].upper()}{stop_tag}",
-                f"{_dot(pnl)} PnL {_m(pnl)} ({pnl / sz * 100 if sz else 0:+.1f}%)",
-                f"TP {int(_f(d.get('arbitrageNum')))}x {_m(d.get('gridProfit'))} · ngambang {_m(d.get('floatProfit'))}",
+                f"{_dot(pnl)} PnL {_m(pnl)} {q} ({pnl / sz * 100 if sz else 0:+.1f}%)",
+                f"TP {int(_f(d.get('arbitrageNum')))}x = {_m(d.get('gridProfit'))} {q}",
+                f"Ngambang {_m(d.get('floatProfit'))} {q}",
                 f"Harga {_px(g['start_px'])} → {_px(px)} ({move:+.2f}% {'✅' if move >= 0 else '⚠️'})",
                 f"Range {pos:.0f}% · SL {d_sl:+.1f}%" + (f" · Liq {(liq / px - 1) * 100:+.1f}%" if liq else ""),
                 ""]
         a = self._active_sum()
         lines += [LINE,
                   f"💰 Total {_dot(a['pnl'])} {_m(a['pnl'])} {q}",
-                  f"TP {a['tp']}x = {_m(a['grid'])}",
-                  f"Ngambang {_m(a['float'])}"]
+                  f"TP {a['tp']}x = {_m(a['grid'])} {q}",
+                  f"Ngambang {_m(a['float'])} {q}"]
         self.notify.send("\n".join(lines))
 
     def _finalize(self, coin: str, reason: str):
@@ -593,7 +594,8 @@ class GridBot:
         lines = [f"⏱ GRID FUTURES {self.lev}x · {_wib(bar + pd.Timedelta(hours=1))}",
                  LINE,
                  f"💼 Saldo {eq:,.2f} {q}",
-                 f"Bebas {free:,.2f} · grid {len(self.grids)}/{len(self.coins)}",
+                 f"Bebas {free:,.2f} {q}",
+                 f"Grid aktif {len(self.grids)}/{len(self.coins)}",
                  "",
                  "🧭 Pasar",
                  f"BTC {_px(btc_close)} · rata² 100hr {_px(btc_sma_v)}",
@@ -607,7 +609,7 @@ class GridBot:
                 d = g.get("last") or {}
                 pnl = _f(d.get("totalPnl"))
                 tag = " 🆕" if c in opened else (" ⏳" if g.get("state") == "stopping" else "")
-                lines.append(f"{_side_icon(g['side'])} {c} {g['side'].upper()}{tag} {_dot(pnl)} {_m(pnl)} · "
+                lines.append(f"{_side_icon(g['side'])} {c} {g['side'].upper()}{tag} {_dot(pnl)} {_m(pnl)} {q} · "
                              f"TP {int(_f(d.get('arbitrageNum')))}x")
             elif c in self.foreign:
                 lines.append(f"✋ {c} grid manual (tidak disentuh)")
@@ -617,12 +619,14 @@ class GridBot:
         lines += ["", LINE]
         if self.grids:
             lines += [f"💰 Grid aktif {_dot(a['pnl'])} {_m(a['pnl'])} {q}",
-                      f"TP {a['tp']}x = {_m(a['grid'])}",
-                      f"Ngambang {_m(a['float'])}",
-                      f"Biaya {_m(a['fee'])} · funding {_m(a['funding'])}",
+                      f"TP {a['tp']}x = {_m(a['grid'])} {q}",
+                      f"Ngambang {_m(a['float'])} {q}",
+                      f"Biaya {_m(a['fee'])} {q}",
+                      f"Funding {_m(a['funding'])} {q}",
                       ""]
         lines += [f"🏁 Grid ditutup: {summ['trades']}",
-                  f"Hari ini {_m(summ['today_pnl'])} · total {_m(summ['realized_pnl'])} {q}"]
+                  f"Hari ini {_m(summ['today_pnl'])} {q}",
+                  f"Total {_m(summ['realized_pnl'])} {q}"]
         self.notify.send("\n".join(lines))
 
     def _lever_note(self) -> str:
