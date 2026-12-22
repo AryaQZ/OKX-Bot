@@ -103,6 +103,9 @@ class GridBot:
         self.cfg = cfg
         self.gp = gs.grid_params(cfg)
         self.lev = int(self.gp["leverage"])
+        # OKX contract grid hanya memasang ~71% posisi dari lever yang dikirim (cek VPS: 1.77x modal pada lever 5,
+        # backtest 2.5x). okx_lever dinaikkan supaya ukuran posisi sama dengan backtest `leverage`.
+        self.okx_lever = int(self.gp.get("okx_lever") or self.lev)
         self.coins = [c.upper() for c in self.gp["coins"]]
         self.syms = {c: gs.swap_symbol(c, cfg.quote) for c in self.coins}
         self._stop_reason = ""
@@ -499,14 +502,14 @@ class GridBot:
         lo, hi, n = gs.plan_range(price, st["atrp"], self.gp)
         ex = self.broker.ex
         lo_s, hi_s = ex.price_to_precision(sym, lo), ex.price_to_precision(sym, hi)
-        mx = self.api.max_grid_qty(inst, lo_s, hi_s, self.lev)
+        mx = self.api.max_grid_qty(inst, lo_s, hi_s, self.okx_lever)
         if mx:
             n = min(n, mx)
         sl = lo * 0.998 if side == "long" else hi * 1.002
         sl_s = ex.price_to_precision(sym, sl)
         sz_s = f"{math.floor(alloc * 100) / 100:.2f}"
         try:
-            aid = self.api.place(inst, side, lo_s, hi_s, n, sz_s, self.lev, sl_s)
+            aid = self.api.place(inst, side, lo_s, hi_s, n, sz_s, self.okx_lever, sl_s)
         except ccxt.NetworkError as e:
             # respons hilang: cek apakah grid ternyata sudah dibuat (jangan sampai dobel)
             log.warning("%s: koneksi putus saat membuka grid (%s) -> cek daftar grid aktif", coin, e)
@@ -527,7 +530,7 @@ class GridBot:
         self._save()
         w = (float(hi_s) / price - 1) * 100
         self.notify.send(
-            f"GRID {side.upper()} {coin} DIBUKA ({self.lev}x)\n"
+            f"GRID {side.upper()} {coin} DIBUKA ({self.lev}x{self._lever_note()})\n"
             f"harga {price:.6g} | range {lo_s} – {hi_s} (±{w:.1f}%) | {n} grid geometrik (~{self.gp['step_pct']}%/grid)\n"
             f"modal {float(sz_s):,.2f} {self.cfg.quote} (nilai posisi maks ~{float(sz_s) * self.lev:,.0f}) | "
             f"stop-loss server {sl_s} | kondisi {regime}")
@@ -568,6 +571,9 @@ class GridBot:
                      f"({summ['trades']} grid ditutup)")
         self.notify.send("\n".join(lines))
 
+    def _lever_note(self) -> str:
+        return f", lever OKX {self.okx_lever}" if self.okx_lever != self.lev else ""
+
     def _active_sum(self) -> dict:
         """Jumlah PnL / TP / biaya / funding semua grid yang masih jalan (data OKX terakhir)."""
         out = {"pnl": 0.0, "grid": 0.0, "float": 0.0, "fee": 0.0, "funding": 0.0, "tp": 0}
@@ -584,7 +590,7 @@ class GridBot:
         print("\n".join([
             console.c("═" * console.W, "d"),
             f" {console.c('OKX GRID FUTURES BOT (LONG & SHORT IKUT TREN)', 'b')}   mode "
-            f"{console.c(mode, 'y' if okx_demo(self.cfg) else 'r', 'b')}   leverage {self.lev}x",
+            f"{console.c(mode, 'y' if okx_demo(self.cfg) else 'r', 'b')}   leverage {self.lev}x{self._lever_note()}",
             f" Ekuitas    : {eq:,.2f} {self.cfg.quote} (bebas {free:,.2f}) · dipakai {gp['equity_use_pct']:g}% · "
             f"dibagi rata ke koin kosong",
             f" Koin       : {', '.join(self.coins)} · grid aktif {len(self.grids)}"

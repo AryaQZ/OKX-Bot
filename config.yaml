@@ -356,6 +356,8 @@ grid:
   enabled: true
   coins: [BTC, ETH, SOL, BNB, XRP]
   leverage: 5               # 2 = paling aman · 3 = seimbang · 5 = ekstrem (tes demo)
+  okx_lever: 7              # lever yang dikirim ke OKX: OKX hanya memasang ~71% posisi (cek 22 Des: 1.77x modal
+                            # pada lever 5 vs backtest 2.5x) -> 7 = ukuran posisi sama dengan backtest 5x
   long: true
   short: true
   equity_use_pct: 90        # modal dipakai (sisanya cadangan), dibagi rata ke koin yang belum punya grid

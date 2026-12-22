@@ -317,7 +317,7 @@ def cmd_grid_check(cfg, args):
         lo, hi, n = gs.plan_range(float(ind["close"]), float(ind["atrp"]), gp)
         inst = b.ex.market(sym)["id"]
         lo_s, hi_s = b.ex.price_to_precision(sym, lo), b.ex.price_to_precision(sym, hi)
-        mx = api.max_grid_qty(inst, lo_s, hi_s, int(gp["leverage"]))
+        mx = api.max_grid_qty(inst, lo_s, hi_s, int(gp.get("okx_lever") or gp["leverage"]))
         sz = math.floor(free * float(gp["equity_use_pct"]) / 100 / n_coins * 100) / 100
         print(f" {coin:<4} {st['why']}\n      rencana: range {lo_s}–{hi_s} · {min(n, mx or n)} grid (maks OKX {mx}) · "
               f"modal ~{sz:,.2f} {cfg.quote}")
