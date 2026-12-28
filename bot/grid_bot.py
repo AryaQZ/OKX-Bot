@@ -33,6 +33,8 @@ STOP_FILE = ROOT / "STOP_FUTURES"     # file pause yang sama dengan bot futures:
 ALGO = "contract_grid"
 EQUITY_EVERY_S = 300
 INCOMPLETE_GRACE_MIN = 10
+MISSING_CHECKS = 30          # grid hilang dari daftar aktif & tidak ada di riwayat: tunggu 30x cek (~30 menit)
+STALE_PNL_MIN = 15           # data PnL OKX lebih tua dari ini -> laporan diberi tanda
 WIB = pd.Timedelta(hours=7)
 
 
@@ -198,6 +200,7 @@ class GridBot:
         self._refresh_live()
         ours = {g["algo_id"] for g in self.grids.values()}
         for coin, g in list(self.grids.items()):
+            g.pop("missing", None)                     # hitungan dari sebelum restart tidak berurutan lagi
             if g["algo_id"] not in self.live:
                 self._finalize(coin, g.get("stop_reason") or "okx_stop")
         inst2coin = {v: k for k, v in self.inst.items()}
@@ -219,7 +222,7 @@ class GridBot:
         for d in (data[0].get("details", []) if data else []):
             if d.get("ccy") == self.cfg.quote:
                 free = _f(d.get("availBal"))
-        in_grids = sum(_f(g.get("sz")) + _f(self.live.get(g["algo_id"], {}).get("totalPnl"))
+        in_grids = sum(_f(g.get("sz")) + _f((self.live.get(g["algo_id"]) or g.get("last") or {}).get("totalPnl"))
                        for g in self.grids.values() if g.get("state") == "running")
         return free, free + in_grids
 
@@ -331,8 +334,11 @@ class GridBot:
             if d is None:                              # grid sudah berhenti (SL server / likuidasi / manual / bot)
                 self._finalize(coin, g.get("stop_reason") or "okx_stop")
                 continue
+            if g.pop("missing", None):
+                log.info("%s: grid muncul lagi di daftar aktif OKX -> tetap dipantau", coin)
             g["last"] = {k: d.get(k) for k in ("totalPnl", "gridProfit", "floatProfit", "pnlRatio", "arbitrageNum",
-                                               "liqPx", "state", "investment", "fee", "fundingFee", "actualLever")}
+                                               "liqPx", "state", "investment", "fee", "fundingFee", "actualLever",
+                                               "uTime")}
             if g.get("state") == "stopping" and time.time() - g.get("stop_ts", 0) > 600:
                 log.warning("%s: grid belum berhenti 10 menit setelah perintah stop -> kirim ulang", coin)
                 self._stop(coin, g.get("stop_reason") or "manual")
@@ -402,7 +408,7 @@ class GridBot:
             return
         prices = self.md.last_prices([self.syms[c] for c in self.grids])
         q = self.cfg.quote
-        lines = [f"📌 GRID AKTIF · {_wib(now)}", LINE]
+        lines = [f"📌 GRID AKTIF · {_wib(now)}", LINE, *self._stale_lines(now)]
         for c, g in self.grids.items():
             d = g.get("last") or {}
             px = prices.get(self.syms[c]) or g["start_px"]
@@ -445,8 +451,15 @@ class GridBot:
         except Exception as e:  # noqa: BLE001
             log.warning("%s: riwayat grid %s belum bisa diambil (%s) -> coba lagi nanti", coin, g["algo_id"], e)
             return
-        if h is None and time.time() - g.get("stop_ts", g["start_ts"]) < 1800:
-            return                                     # riwayat OKX belum muncul -> tunggu
+        if h is None:
+            # Hilang dari daftar aktif tapi belum ada di riwayat: bisa jadi OKX hanya salah kirim daftar kosong.
+            # Jangan langsung dianggap selesai, nanti grid yang masih jalan tidak dipantau lagi.
+            g["missing"] = int(g.get("missing") or 0) + 1
+            if g["missing"] == 1:
+                log.warning("%s: grid %s tidak ada di daftar aktif maupun riwayat OKX -> tunggu, belum dianggap "
+                            "selesai", coin, g["algo_id"])
+            if g["missing"] < MISSING_CHECKS:
+                return
         last = g.get("last") or {}
         pnl = _f((h or {}).get("totalPnl"), _f(last.get("totalPnl")))
         sz = _f(g.get("sz"))
@@ -474,7 +487,9 @@ class GridBot:
             f"Alasan: {gs.EXIT_TXT.get(reason, reason)}\n"
             f"Modal {sz:,.2f} {self.cfg.quote}\n"
             f"Hasil {_dot(pnl)} {_m(pnl)} {self.cfg.quote} ({pnl / sz * 100 if sz else 0:+.2f}%)\n"
-            f"TP {int(_f((h or last).get('arbitrageNum'), 0))}x · umur {max(0.0, end_ts - g['start_ts']) / 3600:.0f} jam")
+            f"TP {int(_f((h or last).get('arbitrageNum'), 0))}x · umur {max(0.0, end_ts - g['start_ts']) / 3600:.0f} jam"
+            + ("" if h else "\n⚠️ Belum ada di riwayat OKX, hasil dari data terakhir.\nCek di aplikasi OKX grid ini "
+                            "benar sudah berhenti."))
 
     def _stop(self, coin: str, reason: str):
         g = self.grids[coin]
@@ -644,6 +659,7 @@ class GridBot:
         up = btc_close > btc_sma_v
         lines = [f"⏱ GRID FUTURES {self.lev}x · {_wib(bar + pd.Timedelta(hours=1))}",
                  LINE,
+                 *self._stale_lines(pd.Timestamp.now(tz="UTC")),
                  f"💼 Saldo {eq:,.2f} {q}",
                  f"Bebas {free:,.2f} {q}",
                  f"Grid aktif {len(self.grids)}/{self.max_active}",
@@ -722,6 +738,19 @@ class GridBot:
         """'Modal 9,732.91 USDT · posisi ~17,290' (posisi = modal x leverage nyata dari OKX)."""
         sz = _f(g.get("sz")); lev = _f((g.get("last") or {}).get("actualLever"))
         return f"Modal {sz:,.2f} {self.cfg.quote}" + (f" · posisi ~{sz * lev:,.0f} {self.cfg.quote}" if lev else "")
+
+    def _stale_lines(self, now: pd.Timestamp) -> list[str]:
+        """Peringatan jika angka PnL dari OKX sudah lama tidak diperbarui (server OKX macet)."""
+        upd = {c: _f((g.get("last") or {}).get("uTime")) / 1000 for c, g in self.grids.items()}
+        old = {c: t for c, t in upd.items() if t > 0 and now.timestamp() - t > STALE_PNL_MIN * 60}
+        if not old:
+            return []
+        t = min(old.values())
+        who = "" if len(old) == len(self.grids) else f" ({', '.join(old)})"
+        return [f"⚠️ Data PnL OKX telat{who}",
+                f"Terakhir update {_wib(t)}",
+                "Angka PnL di bawah belum terbaru.",
+                LINE]
 
     def _active_sum(self) -> dict:
         """Jumlah PnL / TP / biaya / funding semua grid yang masih jalan (data OKX terakhir)."""
