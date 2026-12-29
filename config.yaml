@@ -379,3 +379,4 @@ grid:
   liq_guard_pct: 5          # pengaman likuidasi: harga tinggal < 5% dari titik likuidasi -> grid ditutup (0 = mati)
   max_loss_pct: 85          # stop-loss rugi maksimal per grid (% modal grid), dipasang di server OKX: kena SEBELUM
                             # likuidasi (rugi ~92-99%) walau bot mati. Sisa ke 90% untuk selisih harga. 0 = mati
+                            # Hanya dipakai jika likuidasi lebih dekat dari stop-loss harga (OKX: tidak bisa keduanya)
