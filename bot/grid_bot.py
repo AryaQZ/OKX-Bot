@@ -34,6 +34,7 @@ ALGO = "contract_grid"
 EQUITY_EVERY_S = 300
 INCOMPLETE_GRACE_MIN = 10
 MISSING_CHECKS = 30          # grid hilang dari daftar aktif & tidak ada di riwayat: tunggu 30x cek (~30 menit)
+MAX_LOSS_RETRY_S = 1800      # stop-loss rugi maksimal gagal dipasang -> coba lagi tiap 30 menit
 STALE_PNL_MIN = 15           # data PnL OKX lebih tua dari ini -> laporan diberi tanda
 WIB = pd.Timedelta(hours=7)
 
@@ -116,6 +117,16 @@ class GridApi:
         """Hentikan grid & tutup semua posisinya dengan market (stopType 1)."""
         self._first(self.ex.private_post_tradingbot_grid_stop_order_algo(
             [{"algoId": algo_id, "instId": inst_id, "algoOrdType": ALGO, "stopType": "1"}]))
+
+    def details(self, algo_id: str) -> dict:
+        r = retry(self.ex.private_get_tradingbot_grid_orders_algo_details, {"algoOrdType": ALGO, "algoId": algo_id})
+        return (r.get("data") or [{}])[0]
+
+    def set_max_loss(self, algo_id: str, inst_id: str, ratio: str, sl: str) -> None:
+        """Pasang stop-loss % rugi (slRatio) di grid yang sedang jalan. slTriggerPx lama ikut dikirim supaya
+        stop-loss di batas range tidak terhapus."""
+        self._first(self.ex.private_post_tradingbot_grid_amend_order_algo(
+            {"algoId": algo_id, "instId": inst_id, "slTriggerPx": sl, "slRatio": ratio}))
 
     def pending(self) -> list[dict]:
         return list(retry(self.ex.private_get_tradingbot_grid_orders_algo_pending,
@@ -343,6 +354,7 @@ class GridBot:
                 log.warning("%s: grid belum berhenti 10 menit setelah perintah stop -> kirim ulang", coin)
                 self._stop(coin, g.get("stop_reason") or "manual")
         self._liq_guard()
+        self._ensure_max_loss()
         self._save()
         if time.time() - self.last_equity_ts >= EQUITY_EVERY_S:
             free, eq = self.balance()
@@ -390,6 +402,54 @@ class GridBot:
                 f"PnL saat ini {_dot(pnl_now)} {_m(pnl_now)} {self.cfg.quote}")
             self._stop(c, "likuidasi_dekat")
 
+    def _ensure_max_loss(self):
+        """Stop-loss rugi maksimal di server OKX (grid.max_loss_pct, % modal grid). Di leverage tinggi titik
+        likuidasi lebih dekat daripada stop-loss di batas range, jadi tanpa ini grid bisa dilikuidasi saat bot mati.
+        Dianggap terpasang hanya jika OKX mengembalikan slRatio yang sama saat dibaca ulang."""
+        want = float(self.gp.get("max_loss_pct") or 0)
+        if want <= 0:
+            return
+        ratio = f"{want / 100:g}"
+        for c, g in self.grids.items():
+            if g.get("state") != "running" or g["algo_id"] not in self.live or g.get("max_loss") == want \
+                    or time.time() - g.get("max_loss_try", 0) < MAX_LOSS_RETRY_S:
+                continue
+            g["max_loss_try"] = time.time()
+            err = ""
+            try:
+                self.api.set_max_loss(g["algo_id"], g["inst_id"], ratio, self.broker.ex.price_to_precision(
+                    self.syms[c], g["sl"]))
+            except Exception as e:  # noqa: BLE001  (hasil akhir ditentukan dari pembacaan ulang di bawah)
+                err = str(e)[:200]
+            try:
+                d = self.api.details(g["algo_id"])
+                if abs(abs(_f(d.get("slRatio"))) - want / 100) < 1e-6:
+                    g["max_loss"] = want
+                    log.info("%s: stop-loss rugi maksimal %s%% terpasang di OKX (slRatio %s, slTriggerPx %s)", c,
+                             f"{want:g}", d.get("slRatio"), d.get("slTriggerPx"))
+                    self.notify.send(f"🛑 BATAS RUGI TERPASANG · {c}\n{LINE}\n"
+                                     f"Rugi maksimal {want:g}% modal grid\n"
+                                     f"= {_f(g.get('sz')) * want / 100:,.2f} {self.cfg.quote}\n"
+                                     f"Dipasang di server OKX, tetap jalan\nwalau bot mati.")
+                    if not _f(d.get("slTriggerPx")):
+                        log.warning("%s: stop-loss harga di batas range tidak ada lagi di OKX (tinggal stop-loss %%)", c)
+                    continue
+                err = err or f"OKX membaca slRatio={d.get('slRatio')!r}"
+            except Exception as e:  # noqa: BLE001
+                err = err or str(e)[:200]
+            g.pop("max_loss", None)
+            log.warning("%s: stop-loss rugi maksimal belum terpasang (%s) -> coba lagi 30 menit lagi", c, err)
+            if not g.get("max_loss_warned"):
+                g["max_loss_warned"] = True
+                self.notify.send(f"⚠️ {c}: batas rugi {want:g}% BELUM terpasang di OKX\n{err}\n"
+                                 f"Dicoba lagi tiap 30 menit. Pengaman likuidasi bot tetap aktif.")
+
+    def _max_loss_txt(self, g: dict) -> list[str]:
+        want = float(self.gp.get("max_loss_pct") or 0)
+        if want <= 0:
+            return []
+        return [f"Batas rugi -{want:g}% modal" + (" ✅" if g.get("max_loss") == want else " ⚠️ belum terpasang")]
+
     def _maybe_grid_report(self):
         """Laporan singkat GRID AKTIF ke Telegram tiap N menit (telegram.position_report_min, default 10;
         0 = mati), hanya jika ada grid aktif. Slot awal jam dilewati (sudah ada laporan 1 jam)."""
@@ -430,6 +490,7 @@ class GridBot:
                 *self._queue_lines(g, self._queue(c, g)),
                 f"Harga {_px(g['start_px'])} → {_px(px)} ({move:+.2f}% {'✅' if move >= 0 else '⚠️'})",
                 f"Range {pos:.0f}% · SL {d_sl:+.1f}%" + (f" · Liq {(liq / px - 1) * 100:+.1f}%" if liq else ""),
+                *self._max_loss_txt(g),
                 ""]
         a = self._active_sum()
         lines += [LINE,
@@ -734,10 +795,16 @@ class GridBot:
         return [f"{indent}⏳ Antri TP {qd['tp_n']} {tp_w} · ~{qd['tp_usd']:,.0f} {q}",
                 f"{indent}➕ Antri tambah {qd['add_n']} {add_w} · ~{qd['add_usd']:,.0f} {q}"]
 
+    @staticmethod
+    def _pos_usd(g: dict) -> float:
+        """Nilai posisi (USDT). actualLever OKX = posisi / nilai grid SEKARANG (modal + PnL), bukan / modal awal."""
+        d = g.get("last") or {}
+        return max(0.0, _f(g.get("sz")) + _f(d.get("totalPnl"))) * _f(d.get("actualLever"))
+
     def _modal_txt(self, g: dict) -> str:
-        """'Modal 9,732.91 USDT · posisi ~17,290' (posisi = modal x leverage nyata dari OKX)."""
-        sz = _f(g.get("sz")); lev = _f((g.get("last") or {}).get("actualLever"))
-        return f"Modal {sz:,.2f} {self.cfg.quote}" + (f" · posisi ~{sz * lev:,.0f} {self.cfg.quote}" if lev else "")
+        """'Modal 9,732.91 USDT · posisi ~17,290 USDT'."""
+        pos = self._pos_usd(g)
+        return f"Modal {_f(g.get('sz')):,.2f} {self.cfg.quote}" + (f" · posisi ~{pos:,.0f} {self.cfg.quote}" if pos else "")
 
     def _stale_lines(self, now: pd.Timestamp) -> list[str]:
         """Peringatan jika angka PnL dari OKX sudah lama tidak diperbarui (server OKX macet)."""
@@ -757,7 +824,7 @@ class GridBot:
         out = {"pnl": 0.0, "grid": 0.0, "float": 0.0, "fee": 0.0, "funding": 0.0, "tp": 0, "modal": 0.0, "pos": 0.0}
         for g in self.grids.values():
             d = g.get("last") or {}
-            out["modal"] += _f(g.get("sz")); out["pos"] += _f(g.get("sz")) * _f(d.get("actualLever"))
+            out["modal"] += _f(g.get("sz")); out["pos"] += self._pos_usd(g)
             out["pnl"] += _f(d.get("totalPnl")); out["grid"] += _f(d.get("gridProfit"))
             out["float"] += _f(d.get("floatProfit")); out["fee"] += _f(d.get("fee"))
             out["funding"] += _f(d.get("fundingFee")); out["tp"] += int(_f(d.get("arbitrageNum")))

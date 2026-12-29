@@ -40,6 +40,7 @@ DEFAULTS = {
     "min_investment_usdt": 10.0,
     "history_days": 110,
     "liq_guard_pct": 5.0,
+    "max_loss_pct": 85.0,
     "okx_lever": None,
     "max_active_grids": None,
 }
